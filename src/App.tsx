@@ -1,0 +1,2790 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  Cell,
+} from 'recharts';
+import {
+  Box,
+  ShieldAlert,
+  FileText,
+  FolderKanban,
+  Layers,
+  CheckCircle2,
+  AlertTriangle,
+  UploadCloud,
+  Eye,
+  User,
+  LogOut,
+  Search,
+  Plus,
+  ChevronRight,
+  ArrowRight,
+  Activity,
+  Wrench,
+  RefreshCw,
+  MessageSquare,
+  Download,
+  Lock,
+  Mail,
+  Cpu,
+  Database,
+  Compass,
+  Edit3,
+  Trash2,
+  X,
+  Clock,
+  Info,
+  EyeOff,
+} from 'lucide-react';
+import { BimViewer3D, type BimElement, type HighlightClash } from './components/BimViewer3D';
+import { LandingScrub } from './components/LandingScrub';
+import { generateClashGuardPdf } from './services/pdfReport';
+
+type AppView =
+  | 'landing'
+  | 'login'
+  | 'register'
+  | 'forgot'
+  | 'dashboard'
+  | 'projects'
+  | 'project_detail'
+  | 'upload'
+  | 'viewer'
+  | 'clashes'
+  | 'issues'
+  | 'reports';
+
+export default function App() {
+  // Navigation & Memory-Only Auth State
+  const [currentView, setCurrentView] = useState<AppView>('landing');
+  const [user, setUser] = useState<{ id: string; name: string; email: string; role: string } | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+
+  // Forms for Auth & Password Reset
+  const [authForm, setAuthForm] = useState({
+    name: '',
+    email: '',
+    password: '',
+    confirmPassword: '',
+  });
+  const [resetForm, setResetForm] = useState({
+    email: '',
+    code: '',
+    newPassword: '',
+    step: 'request' as 'request' | 'confirm',
+    issuedCode: '',
+  });
+
+  // Core Domain State
+  const [projects, setProjects] = useState<any[]>([]);
+  const [activeProject, setActiveProject] = useState<any | null>(null);
+  const [dashboardStats, setDashboardStats] = useState<any>(null);
+  const [models, setModels] = useState<any[]>([]);
+  const [activeModelId, setActiveModelId] = useState<string>('');
+  const [elements, setElements] = useState<BimElement[]>([]);
+  const [clashes, setClashes] = useState<any[]>([]);
+  const [clashRuns, setClashRuns] = useState<any[]>([]);
+  const [issues, setIssues] = useState<any[]>([]);
+  const [reports, setReports] = useState<any[]>([]);
+  const [highlightedClash, setHighlightedClash] = useState<HighlightClash | null>(null);
+
+  // UI Filters & Modals
+  const [globalSearch, setGlobalSearch] = useState('');
+  const [projectSearch, setProjectSearch] = useState('');
+  const [projectStatusFilter, setProjectStatusFilter] = useState('All');
+
+  const [clashSearch, setClashSearch] = useState('');
+  const [clashFilterSeverity, setClashFilterSeverity] = useState('All');
+  const [clashFilterCategory, setClashFilterCategory] = useState('All');
+  const [clashFilterStatus, setClashFilterStatus] = useState('All');
+  const [clashSortBy, setClashSortBy] = useState<'severity' | 'date' | 'id'>('severity');
+
+  const [elementSearch, setElementSearch] = useState('');
+  const [elementCatFilter, setElementCatFilter] = useState('All');
+
+  const [issueStatusFilter, setIssueStatusFilter] = useState('All');
+  const [selectedIssue, setSelectedIssue] = useState<any | null>(null);
+  const [newCommentText, setNewCommentText] = useState('');
+
+  // Project Modal (Create / Edit)
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<any | null>(null);
+  const [projectForm, setProjectForm] = useState({
+    name: '',
+    description: '',
+    buildingType: 'Commercial',
+    location: '',
+    clientName: '',
+    startDate: new Date().toISOString().slice(0, 10),
+    status: 'Active',
+  });
+  const [deleteTargetProject, setDeleteTargetProject] = useState<any | null>(null);
+
+  // Issue Creation Modal
+  const [issueModalOpen, setIssueModalOpen] = useState(false);
+  const [issueForm, setIssueForm] = useState({
+    clashId: '',
+    title: '',
+    description: '',
+    assignee: '',
+    priority: 'High',
+    dueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+  });
+
+  // Upload & Processing State
+  const [dragActive, setDragActive] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [processingStage, setProcessingStage] = useState<
+    'idle' | 'Uploading' | 'Validating' | 'Parsing IFC' | 'Extracting Elements' | 'Preparing 3D Model' | 'Completed' | 'Failed'
+  >('idle');
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [processingError, setProcessingError] = useState<string | null>(null);
+  const [toleranceMm, setToleranceMm] = useState(1);
+  const [runningClashDetection, setRunningClashDetection] = useState(false);
+  const [generatingPdf, setGeneratingPdf] = useState(false);
+
+  // Toast Notification
+  const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
+
+  const notify = (msg: string, type: 'success' | 'error' = 'success') => {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 4000);
+  };
+
+  // Authenticated fetch helper
+  const apiFetch = async (url: string, options: RequestInit = {}) => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...((options.headers as Record<string, string>) || {}),
+    };
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
+    const res = await fetch(url, { ...options, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401 && authToken) {
+        setAuthToken(null);
+        setUser(null);
+        setCurrentView('login');
+      }
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  };
+
+  useEffect(() => {
+    if (authToken) {
+      refreshAllWorkspaceData();
+    }
+  }, [authToken]);
+
+  const refreshAllWorkspaceData = async () => {
+    try {
+      const [projList, stats] = await Promise.all([
+        apiFetch('/api/projects'),
+        apiFetch('/api/dashboard/stats'),
+      ]);
+      setProjects(projList);
+      setDashboardStats(stats);
+      if (projList.length > 0) {
+        const targetId = activeProject && projList.some((p: any) => p.id === activeProject.id)
+          ? activeProject.id
+          : projList[0].id;
+        await loadProjectDetails(targetId);
+      } else {
+        setActiveProject(null);
+        setModels([]);
+        setElements([]);
+        setClashes([]);
+        setClashRuns([]);
+        setIssues([]);
+        setReports([]);
+      }
+    } catch (e: any) {
+      notify(e.message || 'Failed to sync workspace', 'error');
+    }
+  };
+
+  const loadProjectDetails = async (projId: string) => {
+    try {
+      const data = await apiFetch(`/api/projects/${projId}`);
+      setActiveProject(data);
+      const loadedModels = data.models || [];
+      setModels(loadedModels);
+      setClashes(data.clashes || []);
+      setClashRuns(data.clashRuns || []);
+      setIssues(data.issues || []);
+      setReports(data.reports || []);
+
+      const preferredModelId =
+        loadedModels.find((m: any) => m.id === activeModelId)?.id ||
+        loadedModels[loadedModels.length - 1]?.id ||
+        '';
+      setActiveModelId(preferredModelId);
+
+      const elData = await apiFetch(
+        preferredModelId
+          ? `/api/projects/${projId}/elements?modelId=${encodeURIComponent(preferredModelId)}`
+          : `/api/projects/${projId}/elements`
+      );
+      setElements(elData);
+    } catch (e: any) {
+      notify(e.message || 'Failed to load project details', 'error');
+    }
+  };
+
+  const handleSelectModel = async (modelId: string) => {
+    setActiveModelId(modelId);
+    if (!activeProject) return;
+    try {
+      const elData = await apiFetch(
+        `/api/projects/${activeProject.id}/elements?modelId=${encodeURIComponent(modelId)}`
+      );
+      setElements(elData);
+    } catch (e: any) {
+      notify(e.message, 'error');
+    }
+  };
+
+  // ================= AUTH HANDLERS =================
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: authForm.email, password: authForm.password }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Login failed');
+      setAuthToken(data.token);
+      setUser(data.user);
+      setCurrentView('dashboard');
+      notify(`Welcome back, ${data.user.name}`);
+    } catch (err: any) {
+      setAuthError(err.message);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleDemoLogin = async () => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alex.morgan@mepclashguard.com', password: 'password123' }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Demo login failed');
+      setAuthToken(data.token);
+      setUser(data.user);
+      setCurrentView('dashboard');
+      notify(`Signed in as ${data.user.name}`);
+    } catch (err: any) {
+      setAuthError(err.message);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (authForm.password !== authForm.confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    if (authForm.password.length < 8) {
+      setAuthError('Password must be at least 8 characters long.');
+      return;
+    }
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: authForm.name,
+          email: authForm.email,
+          password: authForm.password,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Registration failed');
+      setAuthToken(data.token);
+      setUser(data.user);
+      setCurrentView('dashboard');
+      notify('Account created successfully');
+    } catch (err: any) {
+      setAuthError(err.message);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      if (resetForm.step === 'request') {
+        const res = await fetch('/api/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: resetForm.email }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to generate reset code');
+        setResetForm({
+          ...resetForm,
+          step: 'confirm',
+          issuedCode: data.prototypeResetCode || '',
+        });
+        notify(data.message);
+      } else {
+        const res = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: resetForm.email,
+            code: resetForm.code,
+            newPassword: resetForm.newPassword,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to reset password');
+        notify(data.message);
+        setResetForm({ email: '', code: '', newPassword: '', step: 'request', issuedCode: '' });
+        setCurrentView('login');
+      }
+    } catch (err: any) {
+      setAuthError(err.message);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    setAuthToken(null);
+    setUser(null);
+    setProjects([]);
+    setActiveProject(null);
+    setDashboardStats(null);
+    setModels([]);
+    setElements([]);
+    setClashes([]);
+    setIssues([]);
+    setCurrentView('landing');
+    notify('Signed out securely');
+  };
+
+  // ================= PROJECT CRUD HANDLERS =================
+  const openCreateProjectModal = () => {
+    setEditingProject(null);
+    setProjectForm({
+      name: '',
+      description: '',
+      buildingType: 'Commercial',
+      location: '',
+      clientName: '',
+      startDate: new Date().toISOString().slice(0, 10),
+      status: 'Active',
+    });
+    setProjectModalOpen(true);
+  };
+
+  const openEditProjectModal = (proj: any) => {
+    setEditingProject(proj);
+    setProjectForm({
+      name: proj.name || '',
+      description: proj.description || '',
+      buildingType: proj.buildingType || 'Commercial',
+      location: proj.location || '',
+      clientName: proj.clientName || '',
+      startDate: proj.startDate || new Date().toISOString().slice(0, 10),
+      status: proj.status || 'Active',
+    });
+    setProjectModalOpen(true);
+  };
+
+  const handleSaveProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      if (editingProject) {
+        await apiFetch(`/api/projects/${editingProject.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(projectForm),
+        });
+        notify('Project updated successfully');
+      } else {
+        const created = await apiFetch('/api/projects', {
+          method: 'POST',
+          body: JSON.stringify(projectForm),
+        });
+        setActiveProject(created);
+        notify('Project created successfully');
+      }
+      setProjectModalOpen(false);
+      await refreshAllWorkspaceData();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleConfirmDeleteProject = async () => {
+    if (!deleteTargetProject) return;
+    try {
+      await apiFetch(`/api/projects/${deleteTargetProject.id}`, { method: 'DELETE' });
+      notify(`Project "${deleteTargetProject.name}" deleted`);
+      setDeleteTargetProject(null);
+      if (activeProject?.id === deleteTargetProject.id) {
+        setActiveProject(null);
+        setCurrentView('projects');
+      }
+      await refreshAllWorkspaceData();
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  // ================= IFC UPLOAD & PROCESSING =================
+  const validateSelectedFile = (file: File): string | null => {
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.ifc') && !lower.endsWith('.ifczip')) {
+      return 'Invalid file type. Only .ifc and .ifczip files are supported.';
+    }
+    if (file.size === 0) {
+      return 'The selected file is empty (0 bytes).';
+    }
+    if (file.size > 50 * 1024 * 1024) {
+      return 'File exceeds the 50 MB upload limit.';
+    }
+    return null;
+  };
+
+  const handleFileChosen = (file: File | null) => {
+    setProcessingError(null);
+    setProcessingStage('idle');
+    if (!file) {
+      setSelectedFile(null);
+      return;
+    }
+    const err = validateSelectedFile(file);
+    if (err) {
+      setSelectedFile(null);
+      setProcessingError(err);
+      notify(err, 'error');
+      return;
+    }
+    setSelectedFile(file);
+  };
+
+  const readFileAsBase64 = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const idx = result.indexOf(',');
+        resolve(idx >= 0 ? result.slice(idx + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('Failed to read file from disk.'));
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handleUploadAndProcess = async () => {
+    if (!activeProject) {
+      notify('Please create or select a project before uploading an IFC model.', 'error');
+      return;
+    }
+    if (!selectedFile) {
+      notify('Please select an .ifc or .ifczip file first.', 'error');
+      return;
+    }
+
+    setProcessingError(null);
+    try {
+      setProcessingStage('Uploading');
+      setUploadProgress(20);
+      const fileBase64 = await readFileAsBase64(selectedFile);
+
+      setProcessingStage('Validating');
+      setUploadProgress(45);
+
+      setProcessingStage('Parsing IFC');
+      setUploadProgress(70);
+
+      const response = await apiFetch(`/api/projects/${activeProject.id}/upload`, {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: selectedFile.name,
+          fileBase64,
+        }),
+      });
+
+      setProcessingStage('Extracting Elements');
+      setUploadProgress(88);
+      await loadProjectDetails(activeProject.id);
+      if (response.model?.id) {
+        setActiveModelId(response.model.id);
+      }
+
+      setProcessingStage('Preparing 3D Model');
+      setUploadProgress(96);
+      await refreshAllWorkspaceData();
+
+      setProcessingStage('Completed');
+      setUploadProgress(100);
+      setSelectedFile(null);
+      notify(`Parsed ${response.summary.totalElements} elements from ${response.model.filename}`);
+    } catch (err: any) {
+      setProcessingStage('Failed');
+      setUploadProgress(0);
+      setProcessingError(err.message || 'IFC parsing failed.');
+      notify(err.message || 'IFC processing failed', 'error');
+    }
+  };
+
+  const handleLoadSampleIfc = async () => {
+    if (!activeProject) {
+      notify('Please create or select a project first.', 'error');
+      return;
+    }
+    setProcessingError(null);
+    try {
+      setProcessingStage('Validating');
+      setUploadProgress(35);
+      setProcessingStage('Parsing IFC');
+      setUploadProgress(65);
+      const response = await apiFetch(`/api/projects/${activeProject.id}/load-sample`, {
+        method: 'POST',
+      });
+      setProcessingStage('Extracting Elements');
+      setUploadProgress(90);
+      await loadProjectDetails(activeProject.id);
+      if (response.model?.id) {
+        setActiveModelId(response.model.id);
+      }
+      await refreshAllWorkspaceData();
+      setProcessingStage('Completed');
+      setUploadProgress(100);
+      notify(`Loaded Sample IFC Demo (${response.summary.totalElements} elements parsed via web-ifc)`);
+    } catch (err: any) {
+      setProcessingStage('Failed');
+      setProcessingError(err.message);
+      notify(err.message, 'error');
+    }
+  };
+
+  // ================= CLASH DETECTION =================
+  const runClashDetection = async () => {
+    const targetModelId = activeModelId || models[models.length - 1]?.id;
+    if (!targetModelId) {
+      notify('Please upload or load an IFC model before running clash detection.', 'error');
+      setCurrentView('upload');
+      return;
+    }
+    setRunningClashDetection(true);
+    try {
+      const data = await apiFetch(`/api/models/${targetModelId}/detect-clashes`, {
+        method: 'POST',
+        body: JSON.stringify({ toleranceMeters: toleranceMm / 1000 }),
+      });
+      await loadProjectDetails(activeProject.id);
+      await refreshAllWorkspaceData();
+      setCurrentView('clashes');
+      notify(
+        data.count === 0
+          ? `Clash detection finished (${data.run.pairsEvaluated} pairs evaluated): 0 potential clash candidates detected.`
+          : `Detected ${data.count} potential clash candidates across ${data.run.pairsEvaluated} MEP pairs.`
+      );
+    } catch (err: any) {
+      notify(err.message, 'error');
+    } finally {
+      setRunningClashDetection(false);
+    }
+  };
+
+  const handleUpdateClashStatus = async (clashId: string, status: string) => {
+    try {
+      await apiFetch(`/api/clashes/${clashId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status }),
+      });
+      await loadProjectDetails(activeProject.id);
+      notify(`Clash ${clashId} marked ${status}`);
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  // ================= ISSUE MANAGEMENT =================
+  const openIssueModalFromClash = (clash?: any) => {
+    if (clash) {
+      setIssueForm({
+        clashId: clash.id,
+        title: `Resolve ${clash.pairType}: ${clash.elementAName} vs ${clash.elementBName}`,
+        description: `Potential bounding-box overlap (${clash.severity}) detected at ${clash.location}. Overlap volume: ${clash.overlapVolume} m³.`,
+        assignee: 'David Vance (MEP Lead)',
+        priority: clash.severity || 'High',
+        dueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+      });
+    } else {
+      setIssueForm({
+        clashId: '',
+        title: '',
+        description: '',
+        assignee: '',
+        priority: 'Medium',
+        dueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+      });
+    }
+    setIssueModalOpen(true);
+  };
+
+  const handleCreateIssue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject) return;
+    try {
+      await apiFetch('/api/issues', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId: activeProject.id,
+          ...issueForm,
+        }),
+      });
+      setIssueModalOpen(false);
+      await loadProjectDetails(activeProject.id);
+      await refreshAllWorkspaceData();
+      notify('Coordination issue created');
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleUpdateIssue = async (issueId: string, updates: { status?: string; assignee?: string; priority?: string }) => {
+    try {
+      const updated = await apiFetch(`/api/issues/${issueId}`, {
+        method: 'PUT',
+        body: JSON.stringify(updates),
+      });
+      if (selectedIssue?.id === issueId) {
+        setSelectedIssue(updated);
+      }
+      await loadProjectDetails(activeProject.id);
+      await refreshAllWorkspaceData();
+      notify('Issue updated');
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  const handleAddComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedIssue || !newCommentText.trim()) return;
+    try {
+      await apiFetch(`/api/issues/${selectedIssue.id}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ text: newCommentText }),
+      });
+      setNewCommentText('');
+      const refreshed = await apiFetch(`/api/projects/${activeProject.id}`);
+      const updatedIss = refreshed.issues.find((i: any) => i.id === selectedIssue.id);
+      if (updatedIss) setSelectedIssue(updatedIss);
+      setIssues(refreshed.issues || []);
+      notify('Comment added');
+    } catch (err: any) {
+      notify(err.message, 'error');
+    }
+  };
+
+  // ================= PDF REPORT GENERATION (pdf-lib) =================
+  const handleDownloadPdfReport = async () => {
+    if (!activeProject) {
+      notify('Select a project first to generate a report.', 'error');
+      return;
+    }
+    setGeneratingPdf(true);
+    try {
+      const currentModel = models.find((m) => m.id === activeModelId) || models[models.length - 1] || null;
+      const { bytes, filename } = await generateClashGuardPdf({
+        project: activeProject,
+        model: currentModel,
+        clashes,
+        issues,
+        generatedBy: user?.name || 'BIM Engineer',
+      });
+
+      const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      // Persist report audit record in backend
+      await apiFetch('/api/reports', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId: activeProject.id,
+          filename,
+          totalClashes: clashes.length,
+          totalElements: currentModel?.elementCount || elements.length,
+        }),
+      });
+      await loadProjectDetails(activeProject.id);
+      await refreshAllWorkspaceData();
+      notify(`Downloaded ${filename}`);
+    } catch (err: any) {
+      notify(err.message || 'Failed to generate PDF report', 'error');
+    } finally {
+      setGeneratingPdf(false);
+    }
+  };
+
+  // ================= DERIVED FILTERS =================
+  const filteredProjects = useMemo(() => {
+    return projects.filter((p) => {
+      if (projectStatusFilter !== 'All' && p.status !== projectStatusFilter) return false;
+      const q = (projectSearch || globalSearch).trim().toLowerCase();
+      if (q && !`${p.name} ${p.location} ${p.clientName} ${p.buildingType}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [projects, projectStatusFilter, projectSearch, globalSearch]);
+
+  const filteredElements = useMemo(() => {
+    return elements.filter((el) => {
+      if (elementCatFilter !== 'All' && el.category !== elementCatFilter) return false;
+      const q = (elementSearch || globalSearch).trim().toLowerCase();
+      if (q && !`${el.name} ${el.globalId} ${el.entityType} ${el.storey}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [elements, elementCatFilter, elementSearch, globalSearch]);
+
+  const filteredClashes = useMemo(() => {
+    const severityOrder: Record<string, number> = { Critical: 0, High: 1, Medium: 2, Low: 3 };
+    return clashes
+      .filter((c) => {
+        if (clashFilterSeverity !== 'All' && c.severity !== clashFilterSeverity) return false;
+        if (clashFilterStatus !== 'All' && c.status !== clashFilterStatus) return false;
+        if (
+          clashFilterCategory !== 'All' &&
+          c.elementACategory !== clashFilterCategory &&
+          c.elementBCategory !== clashFilterCategory
+        ) {
+          return false;
+        }
+        const q = (clashSearch || globalSearch).trim().toLowerCase();
+        if (q && !`${c.id} ${c.elementAName} ${c.elementBName} ${c.location} ${c.pairType}`.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (clashSortBy === 'severity') {
+          return (severityOrder[a.severity] ?? 9) - (severityOrder[b.severity] ?? 9);
+        }
+        if (clashSortBy === 'date') {
+          return new Date(b.detectionDate).getTime() - new Date(a.detectionDate).getTime();
+        }
+        return a.id.localeCompare(b.id);
+      });
+  }, [clashes, clashFilterSeverity, clashFilterCategory, clashFilterStatus, clashSearch, globalSearch, clashSortBy]);
+
+  const filteredIssues = useMemo(() => {
+    return issues.filter((iss) => {
+      if (issueStatusFilter !== 'All' && iss.status !== issueStatusFilter) return false;
+      const q = globalSearch.trim().toLowerCase();
+      if (q && !`${iss.id} ${iss.title} ${iss.assignee}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [issues, issueStatusFilter, globalSearch]);
+
+  const activeModel = models.find((m) => m.id === activeModelId) || models[models.length - 1] || null;
+
+  return (
+    <div
+      className={
+        currentView === 'landing'
+          ? 'min-h-screen font-sans text-[#0d0c0b]'
+          : 'min-h-screen bg-[#f2f0ec] text-[#0d0c0b] font-sans flex flex-col'
+      }
+    >
+      {/* Notification Toast */}
+      {toast && (
+        <div
+          className={`fixed top-5 right-5 z-[100] px-5 py-3 rounded-xl shadow-2xl flex items-center gap-3 border animate-fade-in ${
+            toast.type === 'error'
+              ? 'bg-rose-950 text-white border-rose-500/50'
+              : 'bg-[#0a0908] text-white border-white/15'
+          }`}
+        >
+          {toast.type === 'error' ? (
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5 text-[#20C8E8] shrink-0" />
+          )}
+          <span className="text-sm font-medium">{toast.msg}</span>
+        </div>
+      )}
+
+      {/* Auth View Header (Hidden on Landing since LandingScrub renders .chrome) */}
+      {!authToken && (currentView === 'login' || currentView === 'register' || currentView === 'forgot') && (
+        <header className="bg-[#f2f0ec]/95 backdrop-blur-sm text-[#0d0c0b] px-6 md:px-11 py-4 flex items-center justify-between border-b border-[rgba(13,12,11,0.14)] sticky top-0 z-30">
+          <button
+            type="button"
+            className="mark"
+            onClick={() => setCurrentView('landing')}
+          >
+            <span className="mark-star" aria-hidden="true">
+              &#10037;
+            </span>
+            &nbsp;MEP ClashGuard
+          </button>
+
+          <div className="flex items-center gap-5">
+            <button
+              type="button"
+              onClick={() => setCurrentView('landing')}
+              className="text-sm text-[#0d0c0b]/75 hover:text-[#0d0c0b] transition cursor-pointer"
+            >
+              Overview
+            </button>
+            {currentView !== 'login' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setCurrentView('login');
+                }}
+                className="text-sm text-[#0d0c0b]/85 hover:text-[#0d0c0b] font-medium transition cursor-pointer"
+              >
+                Login
+              </button>
+            )}
+            {currentView !== 'register' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setCurrentView('register');
+                }}
+                className="pill"
+              >
+                Get Started
+              </button>
+            )}
+          </div>
+        </header>
+      )}
+
+      {/* Authenticated Dashboard Shell */}
+      {authToken &&
+        currentView !== 'landing' &&
+        currentView !== 'login' &&
+        currentView !== 'register' &&
+        currentView !== 'forgot' && (
+          <div className="flex flex-1 min-h-screen">
+            {/* Sidebar */}
+            <aside className="w-64 bg-[#101827] text-slate-300 hidden md:flex flex-col border-r border-slate-800 shrink-0">
+              <div
+                className="p-6 flex items-center gap-3 border-b border-slate-800 cursor-pointer"
+                onClick={() => setCurrentView('dashboard')}
+              >
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#3978F6] to-[#20C8E8] flex items-center justify-center">
+                  <Box className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h1 className="font-bold text-white text-base">MEP ClashGuard</h1>
+                  <span className="text-[10px] text-[#20C8E8] font-semibold uppercase tracking-wider">
+                    BIM Coordination
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-4 border-b border-slate-800/80 bg-slate-900/40">
+                <span className="text-xs text-slate-400 block mb-1">Active Project</span>
+                {projects.length > 0 ? (
+                  <select
+                    className="w-full bg-[#172337] text-white text-xs rounded-lg p-2 border border-slate-700 outline-none"
+                    value={activeProject?.id || ''}
+                    onChange={(e) => {
+                      const proj = projects.find((p) => p.id === e.target.value);
+                      if (proj) {
+                        setHighlightedClash(null);
+                        loadProjectDetails(proj.id);
+                      }
+                    }}
+                  >
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <button
+                    onClick={openCreateProjectModal}
+                    className="w-full py-2 px-3 bg-[#3978F6]/20 text-[#20C8E8] rounded-lg text-xs font-semibold border border-[#3978F6]/30 hover:bg-[#3978F6]/30 transition"
+                  >
+                    + Create First Project
+                  </button>
+                )}
+              </div>
+
+              <nav className="flex-1 p-4 space-y-1 text-sm font-medium">
+                {[
+                  { id: 'dashboard', label: 'Overview', icon: Activity },
+                  { id: 'projects', label: 'Projects', icon: FolderKanban },
+                  { id: 'upload', label: 'Model Upload', icon: UploadCloud },
+                  { id: 'viewer', label: '3D Model Viewer', icon: Eye },
+                  { id: 'clashes', label: 'Clash Detection', icon: ShieldAlert },
+                  { id: 'issues', label: 'Issue Management', icon: Wrench },
+                  { id: 'reports', label: 'PDF Reports', icon: FileText },
+                ].map((item) => {
+                  const Icon = item.icon;
+                  const active =
+                    currentView === item.id || (item.id === 'projects' && currentView === 'project_detail');
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => setCurrentView(item.id as AppView)}
+                      className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition ${
+                        active
+                          ? 'bg-[#3978F6] text-white font-semibold shadow-lg shadow-blue-500/20'
+                          : 'hover:bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <Icon className="w-5 h-5" />
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </nav>
+
+              <div className="p-4 border-t border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-3 overflow-hidden">
+                  <div className="w-9 h-9 rounded-full bg-[#3978F6]/20 text-[#3978F6] flex items-center justify-center font-bold shrink-0">
+                    {user?.name?.[0]?.toUpperCase() || 'U'}
+                  </div>
+                  <div className="overflow-hidden">
+                    <p className="text-xs font-semibold text-white truncate">{user?.name}</p>
+                    <p className="text-[10px] text-slate-400 truncate">{user?.role}</p>
+                  </div>
+                </div>
+                <button
+                  onClick={handleLogout}
+                  className="text-slate-400 hover:text-rose-400 p-2 transition"
+                  title="Logout"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
+            </aside>
+
+            {/* Main Content */}
+            <main className="flex-1 flex flex-col overflow-y-auto min-w-0">
+              {/* Top App Bar */}
+              <header className="bg-white border-b border-slate-200 px-6 md:px-8 py-4 flex flex-wrap items-center justify-between gap-4 sticky top-0 z-20">
+                <div>
+                  <h2 className="text-lg font-bold text-[#101827]">
+                    {currentView === 'dashboard' && `Welcome back, ${user?.name || 'Engineer'}`}
+                    {currentView === 'projects' && 'Project Management'}
+                    {currentView === 'project_detail' && (activeProject?.name || 'Project Details')}
+                    {currentView === 'upload' && 'IFC Model Upload & Web-IFC Processing'}
+                    {currentView === 'viewer' && 'Interactive 3D BIM Viewer'}
+                    {currentView === 'clashes' && 'MEP Clash Detection Results'}
+                    {currentView === 'issues' && 'Coordination Issue Management'}
+                    {currentView === 'reports' && 'PDF Coordination Reports'}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    {activeProject
+                      ? `Active Project: ${activeProject.name} (${activeProject.status})`
+                      : 'No project selected — create a project to start'}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  {/* Mobile view selector */}
+                  <select
+                    className="md:hidden bg-slate-100 text-xs rounded-xl px-3 py-2 border border-slate-200 font-semibold"
+                    value={currentView}
+                    onChange={(e) => setCurrentView(e.target.value as AppView)}
+                  >
+                    <option value="dashboard">Overview</option>
+                    <option value="projects">Projects</option>
+                    <option value="upload">Model Upload</option>
+                    <option value="viewer">3D Viewer</option>
+                    <option value="clashes">Clashes</option>
+                    <option value="issues">Issues</option>
+                    <option value="reports">Reports</option>
+                  </select>
+
+                  <div className="relative hidden sm:block">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={globalSearch}
+                      onChange={(e) => setGlobalSearch(e.target.value)}
+                      placeholder="Filter projects, clashes, elements..."
+                      className="bg-slate-100 pl-9 pr-4 py-2 rounded-xl text-xs w-56 lg:w-64 border border-transparent focus:border-[#3978F6] outline-none transition"
+                    />
+                  </div>
+                  <button
+                    onClick={refreshAllWorkspaceData}
+                    className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 transition"
+                    title="Sync data"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                </div>
+              </header>
+
+              <div className="p-6 md:p-8 flex-1">
+                {/* ================= DASHBOARD VIEW ================= */}
+                {currentView === 'dashboard' && (
+                  <div className="space-y-8 animate-fade-in">
+                    {/* KPI Cards */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-5">
+                      {[
+                        {
+                          label: 'Total Projects',
+                          value: dashboardStats?.totalProjects ?? 0,
+                          icon: FolderKanban,
+                          color: 'text-blue-600',
+                          bg: 'bg-blue-500/10',
+                        },
+                        {
+                          label: 'Uploaded IFC Models',
+                          value: dashboardStats?.totalModels ?? 0,
+                          icon: Database,
+                          color: 'text-cyan-600',
+                          bg: 'bg-cyan-500/10',
+                        },
+                        {
+                          label: 'Detected Clashes',
+                          value: dashboardStats?.totalClashes ?? 0,
+                          icon: ShieldAlert,
+                          color: 'text-amber-600',
+                          bg: 'bg-amber-500/10',
+                        },
+                        {
+                          label: 'Open Issues',
+                          value: dashboardStats?.openIssues ?? 0,
+                          icon: Wrench,
+                          color: 'text-rose-600',
+                          bg: 'bg-rose-500/10',
+                        },
+                        {
+                          label: 'Resolved Issues',
+                          value: dashboardStats?.resolvedIssues ?? 0,
+                          icon: CheckCircle2,
+                          color: 'text-emerald-600',
+                          bg: 'bg-emerald-500/10',
+                        },
+                      ].map((stat, idx) => {
+                        const Icon = stat.icon;
+                        return (
+                          <div
+                            key={idx}
+                            className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between"
+                          >
+                            <div>
+                              <p className="text-xs font-medium text-slate-500">{stat.label}</p>
+                              <h3 className="text-2xl font-bold text-[#101827] mt-1">{stat.value}</h3>
+                            </div>
+                            <div
+                              className={`w-11 h-11 rounded-xl ${stat.bg} ${stat.color} flex items-center justify-center`}
+                            >
+                              <Icon className="w-5 h-5" />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Empty State for Brand New Accounts */}
+                    {projects.length === 0 ? (
+                      <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-12 text-center space-y-5">
+                        <div className="w-16 h-16 bg-blue-50 text-[#3978F6] rounded-2xl mx-auto flex items-center justify-center">
+                          <FolderKanban className="w-8 h-8" />
+                        </div>
+                        <div className="space-y-2">
+                          <h3 className="text-xl font-bold text-[#101827]">Your BIM Workspace is Empty</h3>
+                          <p className="text-xs text-slate-500 max-w-md mx-auto">
+                            Create your first coordination project to upload IFC building models, classify MEP disciplines, run bounding-box clash detection, and export engineering PDF reports.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap justify-center gap-3">
+                          <button
+                            onClick={openCreateProjectModal}
+                            className="bg-[#3978F6] hover:bg-blue-600 text-white px-6 py-3 rounded-xl font-semibold text-sm transition shadow-lg shadow-blue-500/20 flex items-center gap-2"
+                          >
+                            <Plus className="w-4 h-4" /> Create First Project
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {/* Quick Action Banner */}
+                        <div className="bg-gradient-to-r from-[#101827] to-[#172337] rounded-3xl p-7 text-white flex flex-col md:flex-row items-center justify-between shadow-xl gap-6">
+                          <div>
+                            <span className="bg-[#3978F6]/20 text-[#20C8E8] text-xs font-semibold px-3 py-1 rounded-full uppercase tracking-wider">
+                              Active Coordination
+                            </span>
+                            <h3 className="text-2xl font-bold mt-3">{activeProject?.name}</h3>
+                            <p className="text-sm text-slate-300 mt-1 max-w-xl">
+                              Upload IFC models (.ifc / .ifczip), inspect classified MEP elements in Three.js, and detect bounding-box interference candidates.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-3">
+                            <button
+                              onClick={() => setCurrentView('upload')}
+                              className="bg-[#3978F6] hover:bg-blue-600 text-white px-5 py-3 rounded-xl font-semibold text-xs transition shadow-lg shadow-blue-500/30 flex items-center gap-2"
+                            >
+                              <UploadCloud className="w-4 h-4" /> Upload IFC Model
+                            </button>
+                            <button
+                              onClick={() => setCurrentView('viewer')}
+                              className="bg-white/10 hover:bg-white/20 text-white px-5 py-3 rounded-xl font-semibold text-xs transition border border-white/10 flex items-center gap-2"
+                            >
+                              <Eye className="w-4 h-4" /> Open 3D Viewer
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Recharts Analytics */}
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                            <h4 className="font-bold text-[#101827] text-base mb-1">
+                              Clash Severity Distribution
+                            </h4>
+                            <p className="text-xs text-slate-400 mb-4">
+                              Live breakdown of detected potential clash candidates across your projects
+                            </p>
+                            <div className="h-60">
+                              <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={dashboardStats?.severityDistribution || []}>
+                                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                                  <XAxis dataKey="name" tick={{ fontSize: 12 }} />
+                                  <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+                                  <Tooltip />
+                                  <Bar dataKey="count" radius={[8, 8, 0, 0]}>
+                                    {(dashboardStats?.severityDistribution || []).map((entry: any, i: number) => (
+                                      <Cell key={i} fill={entry.fill} />
+                                    ))}
+                                  </Bar>
+                                </BarChart>
+                              </ResponsiveContainer>
+                            </div>
+                          </div>
+
+                          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                            <h4 className="font-bold text-[#101827] text-base mb-1">Project Status Overview</h4>
+                            <p className="text-xs text-slate-400 mb-4">
+                              Coordination lifecycle distribution across owned projects
+                            </p>
+                            <div className="h-60">
+                              <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={dashboardStats?.projectStatusOverview || []}>
+                                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                                  <XAxis dataKey="name" tick={{ fontSize: 12 }} />
+                                  <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+                                  <Tooltip />
+                                  <Bar dataKey="count" radius={[8, 8, 0, 0]}>
+                                    {(dashboardStats?.projectStatusOverview || []).map((entry: any, i: number) => (
+                                      <Cell key={i} fill={entry.fill} />
+                                    ))}
+                                  </Bar>
+                                </BarChart>
+                              </ResponsiveContainer>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Recent Projects & Activity Feed */}
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                            <div className="flex items-center justify-between mb-5">
+                              <h4 className="font-bold text-[#101827] text-base">Recent Projects</h4>
+                              <button
+                                onClick={() => setCurrentView('projects')}
+                                className="text-xs text-[#3978F6] font-semibold hover:underline"
+                              >
+                                View All
+                              </button>
+                            </div>
+                            <div className="space-y-3">
+                              {(dashboardStats?.recentProjects || []).map((p: any) => (
+                                <div
+                                  key={p.id}
+                                  className="p-4 rounded-xl border border-slate-100 hover:border-blue-200 transition bg-slate-50/50 flex items-center justify-between"
+                                >
+                                  <div>
+                                    <h5 className="font-semibold text-sm text-[#101827]">{p.name}</h5>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                      {p.buildingType} • {p.location || 'No location'} • {p.status}
+                                    </p>
+                                  </div>
+                                  <button
+                                    onClick={() => {
+                                      loadProjectDetails(p.id);
+                                      setCurrentView('project_detail');
+                                    }}
+                                    className="px-4 py-2 bg-white border border-slate-200 text-xs font-semibold rounded-lg hover:bg-slate-100 transition"
+                                  >
+                                    Open
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                            <h4 className="font-bold text-[#101827] text-base mb-5">Recent Activities</h4>
+                            {(dashboardStats?.recentActivities || []).length === 0 ? (
+                              <p className="text-xs text-slate-400">No recent activities recorded yet.</p>
+                            ) : (
+                              <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
+                                {(dashboardStats?.recentActivities || []).map((act: any) => (
+                                  <div
+                                    key={act.id}
+                                    className="p-3 rounded-xl border border-slate-100 bg-slate-50/60 flex items-start gap-3 text-xs"
+                                  >
+                                    <Clock className="w-4 h-4 text-[#3978F6] mt-0.5 shrink-0" />
+                                    <div>
+                                      <p className="text-[#101827] font-medium">{act.message}</p>
+                                      <p className="text-[10px] text-slate-400 mt-0.5">
+                                        {new Date(act.timestamp).toLocaleString()}
+                                      </p>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* ================= PROJECTS LIST VIEW ================= */}
+                {currentView === 'projects' && (
+                  <div className="space-y-6 animate-fade-in">
+                    <div className="flex flex-wrap justify-between items-center gap-4">
+                      <div>
+                        <h3 className="text-xl font-bold text-[#101827]">Coordination Projects</h3>
+                        <p className="text-xs text-slate-500">
+                          Manage authorized building projects, models, clash runs, and issue logs.
+                        </p>
+                      </div>
+                      <button
+                        onClick={openCreateProjectModal}
+                        className="bg-[#3978F6] hover:bg-blue-600 text-white px-5 py-2.5 rounded-xl font-semibold text-sm transition shadow-md flex items-center gap-2"
+                      >
+                        <Plus className="w-4 h-4" /> Create New Project
+                      </button>
+                    </div>
+
+                    <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap gap-3 items-center justify-between">
+                      <div className="relative flex-1 min-w-[220px]">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                        <input
+                          type="text"
+                          value={projectSearch}
+                          onChange={(e) => setProjectSearch(e.target.value)}
+                          placeholder="Search by name, client, location, or building type..."
+                          className="w-full bg-slate-50 pl-9 pr-4 py-2 rounded-xl text-xs border border-slate-200 focus:border-[#3978F6] outline-none"
+                        />
+                      </div>
+                      <select
+                        value={projectStatusFilter}
+                        onChange={(e) => setProjectStatusFilter(e.target.value)}
+                        className="bg-slate-50 text-xs rounded-xl px-3 py-2 border border-slate-200 font-semibold outline-none"
+                      >
+                        <option value="All">All Statuses</option>
+                        <option value="Active">Active</option>
+                        <option value="In Review">In Review</option>
+                        <option value="Completed">Completed</option>
+                        <option value="Archived">Archived</option>
+                      </select>
+                    </div>
+
+                    {filteredProjects.length === 0 ? (
+                      <div className="bg-white p-12 rounded-2xl border border-slate-200 text-center space-y-3">
+                        <p className="text-sm font-semibold text-[#101827]">No matching projects found</p>
+                        <p className="text-xs text-slate-500">Create a project or adjust your search filters.</p>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                        {filteredProjects.map((p) => (
+                          <div
+                            key={p.id}
+                            className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between hover:border-blue-300 transition"
+                          >
+                            <div>
+                              <div className="flex justify-between items-start mb-3">
+                                <span className="bg-blue-50 text-[#3978F6] text-[10px] font-bold px-3 py-1 rounded-full uppercase">
+                                  {p.buildingType}
+                                </span>
+                                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                                  {p.status}
+                                </span>
+                              </div>
+                              <h4 className="font-bold text-base text-[#101827]">{p.name}</h4>
+                              <p className="text-xs text-slate-500 mt-2 line-clamp-2">
+                                {p.description || 'No description provided.'}
+                              </p>
+                              <div className="mt-4 space-y-1 text-xs text-slate-600">
+                                <p className="flex items-center gap-1.5">
+                                  <Compass className="w-3.5 h-3.5 text-slate-400" /> {p.location || 'Location unset'}
+                                </p>
+                                {p.clientName && (
+                                  <p className="text-[11px] text-slate-400">Client: {p.clientName}</p>
+                                )}
+                              </div>
+                              <div className="mt-4 flex gap-3 text-[11px] text-slate-500">
+                                <span>{p.modelCount ?? 0} Models</span>
+                                <span>•</span>
+                                <span>{p.clashCount ?? 0} Clashes</span>
+                                <span>•</span>
+                                <span>{p.openIssueCount ?? 0} Open Issues</span>
+                              </div>
+                            </div>
+
+                            <div className="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between">
+                              <button
+                                onClick={() => {
+                                  loadProjectDetails(p.id);
+                                  setCurrentView('project_detail');
+                                }}
+                                className="text-xs font-semibold text-[#3978F6] hover:underline flex items-center gap-1"
+                              >
+                                Open Workspace <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                              <div className="flex items-center gap-3">
+                                <button
+                                  onClick={() => openEditProjectModal(p)}
+                                  className="text-xs text-slate-500 hover:text-[#101827] font-medium flex items-center gap-1"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" /> Edit
+                                </button>
+                                <button
+                                  onClick={() => setDeleteTargetProject(p)}
+                                  className="text-xs text-rose-500 hover:underline font-medium flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> Delete
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ================= PROJECT DETAIL VIEW ================= */}
+                {currentView === 'project_detail' && activeProject && (
+                  <div className="space-y-6 animate-fade-in">
+                    <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-sm">
+                      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="bg-blue-50 text-[#3978F6] text-xs font-bold px-3 py-1 rounded-full">
+                              {activeProject.buildingType}
+                            </span>
+                            <span className="bg-slate-100 text-slate-700 text-xs font-semibold px-3 py-1 rounded-full">
+                              {activeProject.status}
+                            </span>
+                          </div>
+                          <h3 className="text-2xl font-bold text-[#101827] mt-2">{activeProject.name}</h3>
+                          <p className="text-sm text-slate-500 mt-1">{activeProject.description}</p>
+                          <p className="text-xs text-slate-400 mt-3">
+                            Client: {activeProject.clientName || 'N/A'} • Location: {activeProject.location || 'N/A'} • Start: {activeProject.startDate}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap gap-3">
+                          <button
+                            onClick={() => openEditProjectModal(activeProject)}
+                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-4 py-2.5 rounded-xl text-xs font-semibold transition flex items-center gap-1.5"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" /> Edit Project
+                          </button>
+                          <button
+                            onClick={() => setCurrentView('upload')}
+                            className="bg-[#3978F6] hover:bg-blue-600 text-white px-5 py-2.5 rounded-xl text-xs font-semibold transition shadow-md flex items-center gap-2"
+                          >
+                            <UploadCloud className="w-4 h-4" /> Upload IFC Model
+                          </button>
+                          <button
+                            onClick={() => setCurrentView('viewer')}
+                            className="bg-[#101827] hover:bg-slate-800 text-white px-5 py-2.5 rounded-xl text-xs font-semibold transition flex items-center gap-2"
+                          >
+                            <Eye className="w-4 h-4" /> Launch 3D Viewer
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                      {/* Model Versions */}
+                      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                        <h4 className="font-bold text-sm text-[#101827] mb-4">
+                          Processed Model Versions ({models.length})
+                        </h4>
+                        {models.length === 0 ? (
+                          <p className="text-xs text-slate-400">No IFC models uploaded yet.</p>
+                        ) : (
+                          <div className="space-y-3">
+                            {models.map((m: any) => (
+                              <div
+                                key={m.id}
+                                onClick={() => handleSelectModel(m.id)}
+                                className={`p-3 rounded-xl border cursor-pointer transition flex items-center justify-between text-xs ${
+                                  activeModelId === m.id
+                                    ? 'bg-blue-50 border-[#3978F6]'
+                                    : 'bg-slate-50 border-slate-100 hover:border-slate-300'
+                                }`}
+                              >
+                                <div className="overflow-hidden">
+                                  <p className="font-semibold text-[#101827] truncate">{m.filename}</p>
+                                  <p className="text-slate-500 text-[10px] mt-0.5">
+                                    {m.schema} • {m.fileSize} • {m.elementCount} Elements
+                                  </p>
+                                </div>
+                                <span className="px-2 py-1 bg-emerald-100 text-emerald-700 font-bold text-[10px] rounded-md shrink-0">
+                                  {m.status}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Clash Run Summary */}
+                      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                        <h4 className="font-bold text-sm text-[#101827] mb-4">
+                          Clash Runs ({clashRuns.length}) & Severity
+                        </h4>
+                        <div className="space-y-2.5 text-xs">
+                          <div className="flex justify-between items-center p-2.5 bg-rose-50 text-rose-800 rounded-xl font-medium">
+                            <span>Critical / High Severity</span>
+                            <span className="font-bold">
+                              {clashes.filter((c) => c.severity === 'Critical' || c.severity === 'High').length}
+                            </span>
+                          </div>
+                          <div className="flex justify-between items-center p-2.5 bg-amber-50 text-amber-800 rounded-xl font-medium">
+                            <span>Medium Severity</span>
+                            <span className="font-bold">
+                              {clashes.filter((c) => c.severity === 'Medium').length}
+                            </span>
+                          </div>
+                          <div className="flex justify-between items-center p-2.5 bg-emerald-50 text-emerald-800 rounded-xl font-medium">
+                            <span>Resolved Clashes</span>
+                            <span className="font-bold">
+                              {clashes.filter((c) => c.status === 'Resolved').length}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Run Clash Engine */}
+                      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+                        <div>
+                          <h4 className="font-bold text-sm text-[#101827] mb-2">
+                            AABB Bounding-Box Clash Engine
+                          </h4>
+                          <p className="text-xs text-slate-500">
+                            Compares Mechanical, Electrical, and Plumbing bounding boxes to identify potential clash candidates.
+                          </p>
+                        </div>
+                        <button
+                          onClick={runClashDetection}
+                          disabled={runningClashDetection || models.length === 0}
+                          className="mt-6 w-full py-3 bg-[#101827] hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition shadow-md flex items-center justify-center gap-2"
+                        >
+                          <Cpu className="w-4 h-4 text-[#20C8E8]" />
+                          {runningClashDetection ? 'Analyzing Element Pairs...' : 'Run Clash Detection'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* ================= IFC MODEL UPLOAD & CLASSIFICATION VIEW ================= */}
+                {currentView === 'upload' && (
+                  <div className="space-y-8 animate-fade-in">
+                    {!activeProject ? (
+                      <div className="bg-white p-10 rounded-2xl border border-slate-200 text-center space-y-4">
+                        <p className="text-sm font-semibold text-[#101827]">No Active Project Selected</p>
+                        <button
+                          onClick={openCreateProjectModal}
+                          className="px-5 py-2.5 bg-[#3978F6] text-white rounded-xl text-xs font-semibold"
+                        >
+                          Create a Project First
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                          {/* Upload Card */}
+                          <div className="bg-white p-7 rounded-2xl border border-slate-200 shadow-sm space-y-5">
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <h3 className="text-lg font-bold text-[#101827]">Upload IFC Building Model</h3>
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                  Supported formats: .ifc, .ifczip (Max 50 MB)
+                                </p>
+                              </div>
+                              <UploadCloud className="w-7 h-7 text-[#3978F6]" />
+                            </div>
+
+                            <div
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setDragActive(true);
+                              }}
+                              onDragLeave={() => setDragActive(false)}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                setDragActive(false);
+                                const file = e.dataTransfer.files?.[0] || null;
+                                handleFileChosen(file);
+                              }}
+                              className={`border-2 border-dashed rounded-2xl p-8 text-center transition cursor-pointer ${
+                                dragActive
+                                  ? 'border-[#3978F6] bg-blue-50/70'
+                                  : 'border-slate-200 hover:border-[#3978F6] bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="file"
+                                accept=".ifc,.ifczip"
+                                className="hidden"
+                                id="ifc-file-input"
+                                onChange={(e) => handleFileChosen(e.target.files?.[0] || null)}
+                              />
+                              <label htmlFor="ifc-file-input" className="cursor-pointer block space-y-2">
+                                <p className="text-sm font-semibold text-[#101827]">
+                                  Drag &amp; drop your .ifc or .ifczip file here, or{' '}
+                                  <span className="text-[#3978F6] underline">browse files</span>
+                                </p>
+                                <p className="text-xs text-slate-400">
+                                  {selectedFile
+                                    ? `Selected: ${selectedFile.name} (${(selectedFile.size / 1024).toFixed(1)} KB)`
+                                    : 'Parsed directly on the server with web-ifc'}
+                                </p>
+                              </label>
+                            </div>
+
+                            {processingError && (
+                              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 flex items-start gap-2">
+                                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                                <span>{processingError}</span>
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap gap-3">
+                              <button
+                                onClick={handleUploadAndProcess}
+                                disabled={!selectedFile || (processingStage !== 'idle' && processingStage !== 'Completed' && processingStage !== 'Failed')}
+                                className="flex-1 py-3 bg-[#3978F6] hover:bg-blue-600 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition shadow-md"
+                              >
+                                Upload &amp; Parse with web-ifc
+                              </button>
+                              <button
+                                onClick={handleLoadSampleIfc}
+                                className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition border border-slate-200"
+                              >
+                                Load Sample Demo IFC
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Processing Pipeline Stages */}
+                          <div className="bg-white p-7 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+                            <div className="flex items-center justify-between">
+                              <h3 className="text-lg font-bold text-[#101827]">IFC Processing Pipeline</h3>
+                              <span className="text-xs font-bold text-[#3978F6]">{uploadProgress}%</span>
+                            </div>
+                            <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full transition-all duration-300 ${
+                                  processingStage === 'Failed' ? 'bg-rose-500' : 'bg-[#3978F6]'
+                                }`}
+                                style={{ width: `${uploadProgress}%` }}
+                              />
+                            </div>
+
+                            <div className="space-y-2.5 pt-2">
+                              {(
+                                [
+                                  'Uploading',
+                                  'Validating',
+                                  'Parsing IFC',
+                                  'Extracting Elements',
+                                  'Preparing 3D Model',
+                                  'Completed',
+                                ] as const
+                              ).map((stage, idx) => {
+                                const stageOrder = [
+                                  'Uploading',
+                                  'Validating',
+                                  'Parsing IFC',
+                                  'Extracting Elements',
+                                  'Preparing 3D Model',
+                                  'Completed',
+                                ];
+                                const currentIdx = stageOrder.indexOf(processingStage);
+                                const isDone = processingStage === 'Completed' || currentIdx > idx;
+                                const isActive = processingStage === stage && processingStage !== 'Completed';
+                                return (
+                                  <div
+                                    key={stage}
+                                    className={`p-3 rounded-xl flex items-center justify-between text-xs font-medium ${
+                                      isDone
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : isActive
+                                          ? 'bg-blue-50 text-[#3978F6]'
+                                          : 'bg-slate-50 text-slate-400'
+                                    }`}
+                                  >
+                                    <span>{stage}</span>
+                                    {isDone && <CheckCircle2 className="w-4 h-4 text-emerald-500" />}
+                                    {isActive && (
+                                      <div className="w-4 h-4 rounded-full border-2 border-[#3978F6] border-t-transparent animate-spin" />
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {activeModel && (
+                              <div className="pt-2 flex gap-3">
+                                <button
+                                  onClick={() => setCurrentView('viewer')}
+                                  className="flex-1 py-2.5 bg-[#101827] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold transition flex items-center justify-center gap-2"
+                                >
+                                  <Eye className="w-4 h-4" /> Open in 3D Viewer
+                                </button>
+                                <button
+                                  onClick={runClashDetection}
+                                  className="flex-1 py-2.5 bg-[#3978F6] hover:bg-blue-600 text-white rounded-xl text-xs font-semibold transition flex items-center justify-center gap-2"
+                                >
+                                  <ShieldAlert className="w-4 h-4" /> Detect Clashes
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Extracted & Classified Elements Table */}
+                        {elements.length > 0 && (
+                          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                            <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+                              <div>
+                                <h4 className="font-bold text-sm text-[#101827]">
+                                  Extracted &amp; Classified BIM Elements ({filteredElements.length} of {elements.length})
+                                </h4>
+                                <p className="text-xs text-slate-500">
+                                  Model: {activeModel?.filename} ({activeModel?.schema})
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap gap-3">
+                                <input
+                                  type="text"
+                                  value={elementSearch}
+                                  onChange={(e) => setElementSearch(e.target.value)}
+                                  placeholder="Search GlobalId, name, type..."
+                                  className="bg-slate-50 px-3 py-2 rounded-xl text-xs border border-slate-200 outline-none"
+                                />
+                                <select
+                                  value={elementCatFilter}
+                                  onChange={(e) => setElementCatFilter(e.target.value)}
+                                  className="bg-slate-50 px-3 py-2 rounded-xl text-xs border border-slate-200 font-semibold outline-none"
+                                >
+                                  <option value="All">All Categories</option>
+                                  <option value="Mechanical">Mechanical</option>
+                                  <option value="Electrical">Electrical</option>
+                                  <option value="Plumbing">Plumbing</option>
+                                  <option value="Structural">Structural</option>
+                                  <option value="Unclassified">Unclassified</option>
+                                </select>
+                              </div>
+                            </div>
+
+                            <div className="overflow-x-auto max-h-96">
+                              <table className="w-full text-left border-collapse text-xs">
+                                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase sticky top-0">
+                                  <tr>
+                                    <th className="p-3.5">GlobalId</th>
+                                    <th className="p-3.5">Element Name</th>
+                                    <th className="p-3.5">IFC Type</th>
+                                    <th className="p-3.5">MEP Category</th>
+                                    <th className="p-3.5">Storey</th>
+                                    <th className="p-3.5">Dimensions (m)</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {filteredElements.slice(0, 150).map((el) => (
+                                    <tr key={el.id} className="hover:bg-slate-50">
+                                      <td className="p-3.5 font-mono text-[11px] text-slate-600">{el.globalId}</td>
+                                      <td className="p-3.5 font-semibold text-[#101827]">{el.name}</td>
+                                      <td className="p-3.5 text-slate-600">{el.entityType}</td>
+                                      <td className="p-3.5">
+                                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
+                                          {el.category}
+                                        </span>
+                                      </td>
+                                      <td className="p-3.5 text-slate-600">{el.storey}</td>
+                                      <td className="p-3.5 text-slate-500">
+                                        {el.dimensions
+                                          ? `${el.dimensions.width} × ${el.dimensions.height} × ${el.dimensions.depth}`
+                                          : 'No geometry'}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* ================= 3D MODEL VIEWER ================= */}
+                {currentView === 'viewer' && (
+                  <BimViewer3D
+                    elements={elements}
+                    activeModel={activeModel}
+                    highlightedClash={highlightedClash}
+                    onClearClashHighlight={() => setHighlightedClash(null)}
+                    onRunClashDetection={runClashDetection}
+                    onGoToUpload={() => setCurrentView('upload')}
+                    onViewClashes={() => setCurrentView('clashes')}
+                  />
+                )}
+
+                {/* ================= CLASH DETECTION RESULTS ================= */}
+                {currentView === 'clashes' && (
+                  <div className="space-y-6 animate-fade-in">
+                    {/* Accuracy Limitation Disclosure */}
+                    <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3 text-xs text-amber-900">
+                      <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <span className="font-bold">Engineering Accuracy Note (Prototype Detection): </span>
+                        Results below are generated using Axis-Aligned Bounding Box (AABB) overlap analysis across extracted IFC MEP elements. Overlapping bounding boxes identify approximate potential clash candidates and are not verified exact solid-geometry intersections.
+                      </div>
+                    </div>
+
+                    {/* Controls & Filters */}
+                    <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-end justify-between gap-4">
+                      <div className="flex flex-wrap items-end gap-3">
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Search</label>
+                          <input
+                            type="text"
+                            value={clashSearch}
+                            onChange={(e) => setClashSearch(e.target.value)}
+                            placeholder="ID, element, location..."
+                            className="bg-slate-50 text-xs rounded-xl px-3 py-2 border border-slate-200 outline-none w-44"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Severity</label>
+                          <select
+                            className="bg-slate-50 text-xs rounded-xl px-3 py-2 border border-slate-200 font-semibold outline-none"
+                            value={clashFilterSeverity}
+                            onChange={(e) => setClashFilterSeverity(e.target.value)}
+                          >
+                            <option value="All">All Severities</option>
+                            <option value="Critical">Critical</option>
+                            <option value="High">High</option>
+                            <option value="Medium">Medium</option>
+                            <option value="Low">Low</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Category</label>
+                          <select
+                            className="bg-slate-50 text-xs rounded-xl px-3 py-2 border border-slate-200 font-semibold outline-none"
+                            value={clashFilterCategory}
+                            onChange={(e) => setClashFilterCategory(e.target.value)}
+                          >
+                            <option value="All">All Categories</option>
+                            <option value="Mechanical">Mechanical</option>
+                            <option value="Electrical">Electrical</option>
+                            <option value="Plumbing">Plumbing</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Status</label>
+                          <select
+                            className="bg-slate-50 text-xs rounded-xl px-3 py-2 border border-slate-200 font-semibold outline-none"
+                            value={clashFilterStatus}
+                            onChange={(e) => setClashFilterStatus(e.target.value)}
+                          >
+                            <option value="All">All Statuses</option>
+                            <option value="Open">Open</option>
+                            <option value="In Progress">In Progress</option>
+                            <option value="Resolved">Resolved</option>
+                            <option value="Ignored">Ignored</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Sort By</label>
+                          <select
+                            className="bg-slate-50 text-xs rounded-xl px-3 py-2 border border-slate-200 font-semibold outline-none"
+                            value={clashSortBy}
+                            onChange={(e) => setClashSortBy(e.target.value as any)}
+                          >
+                            <option value="severity">Severity</option>
+                            <option value="date">Detection Date</option>
+                            <option value="id">Clash ID</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex items-end gap-3">
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">
+                            Overlap Threshold (mm)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            value={toleranceMm}
+                            onChange={(e) => setToleranceMm(Number(e.target.value) || 0)}
+                            className="bg-slate-50 text-xs rounded-xl px-3 py-2 border border-slate-200 w-24 outline-none"
+                          />
+                        </div>
+                        <button
+                          onClick={runClashDetection}
+                          disabled={runningClashDetection}
+                          className="bg-[#3978F6] hover:bg-blue-600 disabled:opacity-50 text-white px-5 py-2.5 rounded-xl text-xs font-semibold transition shadow-md flex items-center gap-2"
+                        >
+                          <Cpu className="w-4 h-4" />
+                          {runningClashDetection ? 'Running...' : 'Run Clash Detection'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Clash Table */}
+                    <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-auto">
+                      {filteredClashes.length === 0 ? (
+                        <div className="p-12 text-center space-y-2">
+                          <p className="text-sm font-semibold text-[#101827]">
+                            {clashes.length === 0
+                              ? 'Zero potential clash candidates detected'
+                              : 'No clashes match your active filters'}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            {clashes.length === 0
+                              ? 'Upload an IFC model and click Run Clash Detection to evaluate MEP element bounding boxes.'
+                              : 'Clear or adjust your severity, category, or status filters.'}
+                          </p>
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold uppercase tracking-wider">
+                              <th className="p-4">Clash ID</th>
+                              <th className="p-4">Element A</th>
+                              <th className="p-4">Element B</th>
+                              <th className="p-4">Categories</th>
+                              <th className="p-4">Location</th>
+                              <th className="p-4">Severity</th>
+                              <th className="p-4">Status</th>
+                              <th className="p-4 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {filteredClashes.map((c: any) => (
+                              <tr key={c.id} className="hover:bg-slate-50/80 transition">
+                                <td className="p-4 font-mono font-semibold text-[#3978F6]">{c.id}</td>
+                                <td className="p-4 font-medium text-[#101827]">{c.elementAName}</td>
+                                <td className="p-4 font-medium text-[#101827]">{c.elementBName}</td>
+                                <td className="p-4 text-slate-600">{c.pairType}</td>
+                                <td className="p-4 text-slate-500">{c.location}</td>
+                                <td className="p-4">
+                                  <span
+                                    className={`px-2.5 py-1 rounded-full font-bold text-[10px] ${
+                                      c.severity === 'Critical'
+                                        ? 'bg-red-100 text-red-800'
+                                        : c.severity === 'High'
+                                          ? 'bg-rose-100 text-rose-700'
+                                          : c.severity === 'Medium'
+                                            ? 'bg-amber-100 text-amber-700'
+                                            : 'bg-emerald-100 text-emerald-700'
+                                    }`}
+                                  >
+                                    {c.severity}
+                                  </span>
+                                </td>
+                                <td className="p-4">
+                                  <select
+                                    value={c.status}
+                                    onChange={(e) => handleUpdateClashStatus(c.id, e.target.value)}
+                                    className="bg-slate-100 text-xs font-semibold rounded-lg px-2.5 py-1 border border-slate-200 outline-none"
+                                  >
+                                    <option value="Open">Open</option>
+                                    <option value="In Progress">In Progress</option>
+                                    <option value="Resolved">Resolved</option>
+                                    <option value="Ignored">Ignored</option>
+                                  </select>
+                                </td>
+                                <td className="p-4 text-right">
+                                  <div className="flex justify-end gap-2">
+                                    <button
+                                      onClick={() => {
+                                        setHighlightedClash(c);
+                                        setCurrentView('viewer');
+                                      }}
+                                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-semibold transition"
+                                    >
+                                      View in 3D
+                                    </button>
+                                    <button
+                                      onClick={() => openIssueModalFromClash(c)}
+                                      className="px-3 py-1.5 bg-[#3978F6] hover:bg-blue-600 text-white rounded-lg font-semibold transition"
+                                    >
+                                      Open Issue
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* ================= ISSUE MANAGEMENT VIEW ================= */}
+                {currentView === 'issues' && (
+                  <div className="space-y-6 animate-fade-in">
+                    <div className="flex flex-wrap justify-between items-center gap-4">
+                      <div>
+                        <h3 className="text-xl font-bold text-[#101827]">Coordination Issues</h3>
+                        <p className="text-xs text-slate-500">
+                          Track issue assignments, comments, status transitions, and full audit history.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <select
+                          value={issueStatusFilter}
+                          onChange={(e) => setIssueStatusFilter(e.target.value)}
+                          className="bg-white text-xs rounded-xl px-3 py-2.5 border border-slate-200 font-semibold outline-none"
+                        >
+                          <option value="All">All Statuses</option>
+                          <option value="Open">Open</option>
+                          <option value="In Progress">In Progress</option>
+                          <option value="Resolved">Resolved</option>
+                        </select>
+                        <button
+                          onClick={() => openIssueModalFromClash()}
+                          disabled={!activeProject}
+                          className="bg-[#3978F6] hover:bg-blue-600 disabled:opacity-50 text-white px-5 py-2.5 rounded-xl text-xs font-semibold transition shadow-md flex items-center gap-2"
+                        >
+                          <Plus className="w-4 h-4" /> Create Issue
+                        </button>
+                      </div>
+                    </div>
+
+                    {filteredIssues.length === 0 ? (
+                      <div className="bg-white p-12 rounded-2xl border border-slate-200 text-center space-y-2">
+                        <p className="text-sm font-semibold text-[#101827]">No coordination issues yet</p>
+                        <p className="text-xs text-slate-500">
+                          Create an issue from a detected clash candidate or use the Create Issue button above.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                        <div className="lg:col-span-2 space-y-4">
+                          {filteredIssues.map((iss: any) => (
+                            <div
+                              key={iss.id}
+                              onClick={() => setSelectedIssue(iss)}
+                              className={`bg-white p-5 rounded-2xl border shadow-sm cursor-pointer transition flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 ${
+                                selectedIssue?.id === iss.id
+                                  ? 'border-[#3978F6] ring-2 ring-blue-500/10'
+                                  : 'border-slate-200 hover:border-blue-300'
+                              }`}
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2.5">
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                      iss.priority === 'Critical' || iss.priority === 'High'
+                                        ? 'bg-rose-100 text-rose-700'
+                                        : 'bg-amber-100 text-amber-700'
+                                    }`}
+                                  >
+                                    {iss.priority}
+                                  </span>
+                                  <span className="text-xs text-slate-400 font-mono">{iss.id}</span>
+                                  {iss.clashId && (
+                                    <span className="text-[10px] bg-blue-50 text-[#3978F6] px-2 py-0.5 rounded font-semibold">
+                                      Clash: {iss.clashId}
+                                    </span>
+                                  )}
+                                </div>
+                                <h4 className="font-bold text-sm text-[#101827]">{iss.title}</h4>
+                                <p className="text-xs text-slate-500">
+                                  Assignee: <span className="font-semibold text-slate-700">{iss.assignee}</span> • Due:{' '}
+                                  {iss.dueDate} • {(iss.comments || []).length} Comments
+                                </p>
+                              </div>
+
+                              <select
+                                value={iss.status}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => handleUpdateIssue(iss.id, { status: e.target.value })}
+                                className="px-3 py-1.5 bg-slate-100 text-slate-800 font-bold text-xs rounded-xl border border-slate-200 outline-none"
+                              >
+                                <option value="Open">Open</option>
+                                <option value="In Progress">In Progress</option>
+                                <option value="Resolved">Resolved</option>
+                              </select>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Issue Detail, History & Comments Panel */}
+                        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm h-fit space-y-5">
+                          {selectedIssue ? (
+                            <>
+                              <div className="border-b border-slate-100 pb-4 space-y-1.5">
+                                <span className="text-[10px] font-mono text-[#3978F6] font-bold">
+                                  {selectedIssue.id}
+                                </span>
+                                <h4 className="font-bold text-base text-[#101827]">{selectedIssue.title}</h4>
+                                <p className="text-xs text-slate-600">{selectedIssue.description}</p>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-3 text-xs">
+                                <div>
+                                  <label className="text-[10px] text-slate-400 font-bold uppercase block mb-1">
+                                    Status
+                                  </label>
+                                  <select
+                                    value={selectedIssue.status}
+                                    onChange={(e) => handleUpdateIssue(selectedIssue.id, { status: e.target.value })}
+                                    className="w-full bg-slate-50 rounded-xl p-2 border border-slate-200 font-semibold"
+                                  >
+                                    <option value="Open">Open</option>
+                                    <option value="In Progress">In Progress</option>
+                                    <option value="Resolved">Resolved</option>
+                                  </select>
+                                </div>
+                                <div>
+                                  <label className="text-[10px] text-slate-400 font-bold uppercase block mb-1">
+                                    Assignee
+                                  </label>
+                                  <input
+                                    type="text"
+                                    defaultValue={selectedIssue.assignee}
+                                    onBlur={(e) => {
+                                      if (e.target.value !== selectedIssue.assignee) {
+                                        handleUpdateIssue(selectedIssue.id, { assignee: e.target.value });
+                                      }
+                                    }}
+                                    className="w-full bg-slate-50 rounded-xl p-2 border border-slate-200"
+                                  />
+                                </div>
+                              </div>
+
+                              {/* Comments */}
+                              <div className="space-y-2.5">
+                                <h5 className="text-xs font-bold text-[#101827] flex items-center gap-1.5">
+                                  <MessageSquare className="w-3.5 h-3.5 text-[#3978F6]" /> Comments
+                                </h5>
+                                <div className="space-y-2 max-h-40 overflow-y-auto">
+                                  {(selectedIssue.comments || []).length === 0 ? (
+                                    <p className="text-[11px] text-slate-400">No comments yet.</p>
+                                  ) : (
+                                    (selectedIssue.comments || []).map((cm: any) => (
+                                      <div key={cm.id} className="p-2.5 bg-slate-50 rounded-xl text-xs">
+                                        <div className="flex justify-between text-[10px] text-slate-400">
+                                          <span className="font-semibold text-slate-700">{cm.author}</span>
+                                          <span>{new Date(cm.timestamp).toLocaleDateString()}</span>
+                                        </div>
+                                        <p className="text-slate-700 mt-1">{cm.text}</p>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                                <form onSubmit={handleAddComment} className="flex gap-2">
+                                  <input
+                                    type="text"
+                                    value={newCommentText}
+                                    onChange={(e) => setNewCommentText(e.target.value)}
+                                    placeholder="Add coordination note..."
+                                    className="flex-1 bg-slate-50 px-3 py-2 rounded-xl text-xs border border-slate-200 outline-none"
+                                  />
+                                  <button
+                                    type="submit"
+                                    className="px-3 py-2 bg-[#3978F6] text-white rounded-xl text-xs font-semibold"
+                                  >
+                                    Post
+                                  </button>
+                                </form>
+                              </div>
+
+                              {/* Audit History */}
+                              <div className="space-y-2 pt-2 border-t border-slate-100">
+                                <h5 className="text-xs font-bold text-[#101827]">Issue History</h5>
+                                <div className="space-y-1.5 max-h-32 overflow-y-auto text-[11px] text-slate-500">
+                                  {(selectedIssue.history || []).map((h: any, idx: number) => (
+                                    <div key={idx}>
+                                      <span className="font-semibold text-slate-700">{h.by}:</span> {h.action}{' '}
+                                      <span className="text-[10px] text-slate-400">
+                                        ({new Date(h.timestamp).toLocaleTimeString()})
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            </>
+                          ) : (
+                            <p className="text-xs text-slate-400 text-center py-10">
+                              Select an issue on the left to view comments, update assignee, and inspect audit history.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ================= PDF REPORTS VIEW ================= */}
+                {currentView === 'reports' && (
+                  <div className="max-w-3xl mx-auto space-y-6 animate-fade-in">
+                    <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-sm text-center space-y-4">
+                      <div className="w-16 h-16 bg-blue-50 text-[#3978F6] rounded-2xl mx-auto flex items-center justify-center">
+                        <FileText className="w-8 h-8" />
+                      </div>
+                      <div>
+                        <h3 className="text-xl font-bold text-[#101827]">PDF Coordination Report Generator</h3>
+                        <p className="text-xs text-slate-500 mt-1">
+                          Generates a structured multi-page PDF document using pdf-lib from live project, IFC model, clash, and issue records.
+                        </p>
+                      </div>
+
+                      {activeProject ? (
+                        <>
+                          <div className="p-4 bg-slate-50 rounded-xl text-left space-y-1.5 text-xs border border-slate-100">
+                            <p className="font-bold text-[#101827]">Included Report Payload:</p>
+                            <p className="text-slate-600">Project: {activeProject.name}</p>
+                            <p className="text-slate-600">
+                              Active IFC Model: {activeModel ? `${activeModel.filename} (${activeModel.schema})` : 'None uploaded'}
+                            </p>
+                            <p className="text-slate-600">Elements Processed: {activeModel?.elementCount ?? 0}</p>
+                            <p className="text-slate-600">Potential Clash Candidates: {clashes.length}</p>
+                            <p className="text-slate-600">Coordination Issues: {issues.length}</p>
+                          </div>
+
+                          <button
+                            onClick={handleDownloadPdfReport}
+                            disabled={generatingPdf}
+                            className="w-full py-3.5 bg-[#3978F6] hover:bg-blue-600 disabled:opacity-50 text-white rounded-xl text-sm font-semibold transition shadow-lg shadow-blue-500/20 flex items-center justify-center gap-2"
+                          >
+                            <Download className="w-4 h-4" />
+                            {generatingPdf ? 'Building PDF Document...' : 'Generate & Download PDF Report'}
+                          </button>
+                        </>
+                      ) : (
+                        <p className="text-xs text-slate-400">Select or create a project first to export reports.</p>
+                      )}
+                    </div>
+
+                    {reports.length > 0 && (
+                      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+                        <h4 className="font-bold text-sm text-[#101827]">Generated Report Log</h4>
+                        <div className="space-y-2">
+                          {reports.map((rep: any) => (
+                            <div
+                              key={rep.id}
+                              className="p-3 bg-slate-50 rounded-xl border border-slate-100 flex items-center justify-between text-xs"
+                            >
+                              <div>
+                                <p className="font-semibold text-[#101827]">{rep.filename}</p>
+                                <p className="text-[10px] text-slate-400">
+                                  By {rep.generatedBy} • {rep.totalClashes} Clashes • {new Date(rep.createdAt).toLocaleString()}
+                                </p>
+                              </div>
+                              <span className="px-2.5 py-1 bg-emerald-100 text-emerald-700 font-bold text-[10px] rounded-md">
+                                Exported
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </main>
+          </div>
+        )}
+
+      {/* ================= LANDING PAGE (CAST & RENDER SCRUB) ================= */}
+      {currentView === 'landing' && (
+        <LandingScrub
+          isAuthenticated={Boolean(authToken)}
+          onGoLogin={() => {
+            setAuthError(null);
+            setCurrentView('login');
+          }}
+          onGoRegister={() => {
+            setAuthError(null);
+            setCurrentView('register');
+          }}
+          onGoDashboard={() => setCurrentView('dashboard')}
+          onGoViewer={() => setCurrentView('viewer')}
+        />
+      )}
+
+      {/* ================= LOGIN VIEW ================= */}
+      {currentView === 'login' && !authToken && (
+        <div className="flex-1 flex items-center justify-center p-6 md:p-8 bg-[#f2f0ec]">
+          <div className="max-w-md w-full bg-white p-8 rounded-3xl border border-[rgba(13,12,11,0.12)] shadow-xl space-y-6">
+            <div className="text-center space-y-2">
+              <div className="w-12 h-12 bg-[#0a0908] rounded-2xl mx-auto flex items-center justify-center text-white font-medium">
+                <Box className="w-6 h-6" />
+              </div>
+              <h3 className="text-2xl font-medium tracking-tight text-[#0d0c0b]">Welcome Back</h3>
+              <p className="text-xs text-[#0d0c0b]/60">Sign in to your MEP ClashGuard workspace</p>
+            </div>
+
+            {authError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl">
+                {authError}
+              </div>
+            )}
+
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">Email Address</label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-[#0d0c0b]/40 absolute left-3.5 top-3.5" />
+                  <input
+                    type="email"
+                    required
+                    placeholder="you@company.com"
+                    value={authForm.email}
+                    onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
+                    className="w-full bg-[#f2f0ec]/60 pl-10 pr-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="flex justify-between items-center mb-1">
+                  <label className="text-xs font-medium text-[#0d0c0b]/75">Password</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError(null);
+                      setCurrentView('forgot');
+                    }}
+                    className="text-[11px] text-[#0d0c0b] font-medium hover:underline cursor-pointer"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[#0d0c0b]/40 absolute left-3.5 top-3.5" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    value={authForm.password}
+                    onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+                    className="w-full bg-[#f2f0ec]/60 pl-10 pr-10 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3.5 top-3 text-[#0d0c0b]/45 hover:text-[#0d0c0b]"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3.5 bg-[#0a0908] hover:bg-black disabled:opacity-50 text-white rounded-full text-sm font-medium transition cursor-pointer"
+              >
+                {authLoading ? 'Signing in...' : 'Sign In'}
+              </button>
+            </form>
+
+            <button
+              type="button"
+              onClick={handleDemoLogin}
+              disabled={authLoading}
+              className="w-full py-2.5 bg-[#f2f0ec] hover:bg-[#e7e3dc] text-[#0d0c0b] rounded-full text-xs font-medium transition border border-[rgba(13,12,11,0.14)] cursor-pointer"
+            >
+              Sign In with Demo Engineer Account
+            </button>
+
+            <div className="text-center text-xs text-[#0d0c0b]/60 pt-4 border-t border-[rgba(13,12,11,0.1)]">
+              Don't have an account?{' '}
+              <button
+                onClick={() => {
+                  setAuthError(null);
+                  setCurrentView('register');
+                }}
+                className="text-[#0d0c0b] font-medium hover:underline cursor-pointer"
+              >
+                Register here
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= REGISTRATION VIEW ================= */}
+      {currentView === 'register' && !authToken && (
+        <div className="flex-1 flex items-center justify-center p-6 md:p-8 bg-[#f2f0ec]">
+          <div className="max-w-md w-full bg-white p-8 rounded-3xl border border-[rgba(13,12,11,0.12)] shadow-xl space-y-6">
+            <div className="text-center space-y-2">
+              <div className="w-12 h-12 bg-[#0a0908] rounded-2xl mx-auto flex items-center justify-center text-white font-medium">
+                <Box className="w-6 h-6" />
+              </div>
+              <h3 className="text-2xl font-medium tracking-tight text-[#0d0c0b]">Create Account</h3>
+              <p className="text-xs text-[#0d0c0b]/60">Get started with MEP ClashGuard</p>
+            </div>
+
+            {authError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl">
+                {authError}
+              </div>
+            )}
+
+            <form onSubmit={handleRegister} className="space-y-4">
+              <div>
+                <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">Full Name</label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-[#0d0c0b]/40 absolute left-3.5 top-3.5" />
+                  <input
+                    type="text"
+                    required
+                    placeholder="Jordan Taylor"
+                    value={authForm.name}
+                    onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
+                    className="w-full bg-[#f2f0ec]/60 pl-10 pr-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">Email Address</label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-[#0d0c0b]/40 absolute left-3.5 top-3.5" />
+                  <input
+                    type="email"
+                    required
+                    placeholder="jordan@firm.com"
+                    value={authForm.email}
+                    onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
+                    className="w-full bg-[#f2f0ec]/60 pl-10 pr-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">Password (min 8 chars)</label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[#0d0c0b]/40 absolute left-3.5 top-3.5" />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={authForm.password}
+                    onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+                    className="w-full bg-[#f2f0ec]/60 pl-10 pr-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">Confirm Password</label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[#0d0c0b]/40 absolute left-3.5 top-3.5" />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={authForm.confirmPassword}
+                    onChange={(e) => setAuthForm({ ...authForm, confirmPassword: e.target.value })}
+                    className="w-full bg-[#f2f0ec]/60 pl-10 pr-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3.5 bg-[#0a0908] hover:bg-black disabled:opacity-50 text-white rounded-full text-sm font-medium transition cursor-pointer"
+              >
+                {authLoading ? 'Creating Account...' : 'Create Account'}
+              </button>
+            </form>
+
+            <div className="text-center text-xs text-[#0d0c0b]/60 pt-4 border-t border-[rgba(13,12,11,0.1)]">
+              Already have an account?{' '}
+              <button
+                onClick={() => {
+                  setAuthError(null);
+                  setCurrentView('login');
+                }}
+                className="text-[#0d0c0b] font-medium hover:underline cursor-pointer"
+              >
+                Sign in
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= FORGOT PASSWORD VIEW ================= */}
+      {currentView === 'forgot' && !authToken && (
+        <div className="flex-1 flex items-center justify-center p-6 md:p-8 bg-[#f2f0ec]">
+          <div className="max-w-md w-full bg-white p-8 rounded-3xl border border-[rgba(13,12,11,0.12)] shadow-xl space-y-6">
+            <div className="text-center space-y-2">
+              <h3 className="text-2xl font-medium tracking-tight text-[#0d0c0b]">Reset Password</h3>
+              <p className="text-xs text-[#0d0c0b]/60">
+                {resetForm.step === 'request'
+                  ? 'Enter your account email to generate a reset code'
+                  : 'Enter your reset code and new password'}
+              </p>
+            </div>
+
+            {authError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl">
+                {authError}
+              </div>
+            )}
+
+            {resetForm.issuedCode && (
+              <div className="p-3 bg-[#f2f0ec] border border-[rgba(13,12,11,0.14)] text-[#0d0c0b] text-xs rounded-xl">
+                Prototype Reset Code: <span className="font-mono font-bold">{resetForm.issuedCode}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleForgotPassword} className="space-y-4">
+              <div>
+                <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">Email Address</label>
+                <input
+                  type="email"
+                  required
+                  value={resetForm.email}
+                  onChange={(e) => setResetForm({ ...resetForm, email: e.target.value })}
+                  className="w-full bg-[#f2f0ec]/60 px-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                />
+              </div>
+              {resetForm.step === 'confirm' && (
+                <>
+                  <div>
+                    <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">Reset Code</label>
+                    <input
+                      type="text"
+                      required
+                      value={resetForm.code}
+                      onChange={(e) => setResetForm({ ...resetForm, code: e.target.value })}
+                      className="w-full bg-[#f2f0ec]/60 px-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium text-[#0d0c0b]/75 block mb-1">New Password (8+ chars)</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={resetForm.newPassword}
+                      onChange={(e) => setResetForm({ ...resetForm, newPassword: e.target.value })}
+                      className="w-full bg-[#f2f0ec]/60 px-4 py-3 rounded-xl text-xs border border-[rgba(13,12,11,0.14)] focus:border-[#0d0c0b] outline-none"
+                    />
+                  </div>
+                </>
+              )}
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3 bg-[#0a0908] hover:bg-black text-white rounded-full text-sm font-medium transition cursor-pointer"
+              >
+                {resetForm.step === 'request' ? 'Send Reset Code' : 'Update Password'}
+              </button>
+            </form>
+
+            <div className="text-center text-xs text-[#0d0c0b]/60">
+              <button onClick={() => setCurrentView('login')} className="text-[#0d0c0b] font-medium hover:underline cursor-pointer">
+                Back to Sign In
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODALS ================= */}
+      {/* Create / Edit Project Modal */}
+      {projectModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 animate-fade-in">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-bold text-lg text-[#101827]">
+                {editingProject ? 'Edit Project' : 'Create New BIM Project'}
+              </h3>
+              <button onClick={() => setProjectModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveProject} className="space-y-4 text-xs">
+              <div>
+                <label className="font-semibold text-slate-600 block mb-1">Project Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={projectForm.name}
+                  onChange={(e) => setProjectForm({ ...projectForm, name: e.target.value })}
+                  placeholder="e.g. Apex Commercial Tower MEP"
+                  className="w-full bg-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-200 outline-none focus:border-[#3978F6]"
+                />
+              </div>
+              <div>
+                <label className="font-semibold text-slate-600 block mb-1">Description</label>
+                <textarea
+                  rows={2}
+                  value={projectForm.description}
+                  onChange={(e) => setProjectForm({ ...projectForm, description: e.target.value })}
+                  placeholder="Scope of MEP coordination..."
+                  className="w-full bg-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-200 outline-none focus:border-[#3978F6]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-600 block mb-1">Project Type</label>
+                  <select
+                    value={projectForm.buildingType}
+                    onChange={(e) => setProjectForm({ ...projectForm, buildingType: e.target.value })}
+                    className="w-full bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-200 outline-none"
+                  >
+                    <option value="Commercial">Commercial</option>
+                    <option value="Healthcare">Healthcare</option>
+                    <option value="Residential">Residential</option>
+                    <option value="Industrial">Industrial</option>
+                    <option value="Infrastructure">Infrastructure</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-600 block mb-1">Status</label>
+                  <select
+                    value={projectForm.status}
+                    onChange={(e) => setProjectForm({ ...projectForm, status: e.target.value })}
+                    className="w-full bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-200 outline-none"
+                  >
+                    <option value="Active">Active</option>
+                    <option value="In Review">In Review</option>
+                    <option value="Completed">Completed</option>
+                    <option value="Archived">Archived</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-600 block mb-1">Building Location</label>
+                  <input
+                    type="text"
+                    value={projectForm.location}
+                    onChange={(e) => setProjectForm({ ...projectForm, location: e.target.value })}
+                    placeholder="City / District"
+                    className="w-full bg-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-200 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-600 block mb-1">Client / Organization</label>
+                  <input
+                    type="text"
+                    value={projectForm.clientName}
+                    onChange={(e) => setProjectForm({ ...projectForm, clientName: e.target.value })}
+                    placeholder="Client org"
+                    className="w-full bg-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-200 outline-none"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="font-semibold text-slate-600 block mb-1">Start Date</label>
+                <input
+                  type="date"
+                  value={projectForm.startDate}
+                  onChange={(e) => setProjectForm({ ...projectForm, startDate: e.target.value })}
+                  className="w-full bg-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-200 outline-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setProjectModalOpen(false)}
+                  className="px-4 py-2.5 bg-slate-100 text-slate-700 rounded-xl font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 bg-[#3978F6] hover:bg-blue-600 text-white rounded-xl font-semibold"
+                >
+                  {editingProject ? 'Save Changes' : 'Create Project'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteTargetProject && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 animate-fade-in">
+            <h3 className="font-bold text-lg text-[#101827]">Confirm Project Deletion</h3>
+            <p className="text-xs text-slate-600">
+              Are you sure you want to permanently delete{' '}
+              <span className="font-bold text-[#101827]">{deleteTargetProject.name}</span>? All uploaded IFC models, clash runs, and issues for this project will be removed.
+            </p>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                onClick={() => setDeleteTargetProject(null)}
+                className="px-4 py-2 bg-slate-100 text-slate-700 rounded-xl text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleConfirmDeleteProject}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-semibold"
+              >
+                Delete Project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create Issue Modal */}
+      {issueModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 animate-fade-in">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-bold text-lg text-[#101827]">Create Coordination Issue</h3>
+              <button onClick={() => setIssueModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateIssue} className="space-y-4 text-xs">
+              {issueForm.clashId && (
+                <div className="p-2.5 bg-blue-50 text-[#3978F6] rounded-xl font-semibold">
+                  Linked Clash Candidate: {issueForm.clashId}
+                </div>
+              )}
+              <div>
+                <label className="font-semibold text-slate-600 block mb-1">Issue Title *</label>
+                <input
+                  type="text"
+                  required
+                  value={issueForm.title}
+                  onChange={(e) => setIssueForm({ ...issueForm, title: e.target.value })}
+                  className="w-full bg-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-200 outline-none"
+                />
+              </div>
+              <div>
+                <label className="font-semibold text-slate-600 block mb-1">Description</label>
+                <textarea
+                  rows={3}
+                  value={issueForm.description}
+                  onChange={(e) => setIssueForm({ ...issueForm, description: e.target.value })}
+                  className="w-full bg-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-200 outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-600 block mb-1">Assignee</label>
+                  <input
+                    type="text"
+                    value={issueForm.assignee}
+                    onChange={(e) => setIssueForm({ ...issueForm, assignee: e.target.value })}
+                    placeholder="Engineer name"
+                    className="w-full bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-200 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-600 block mb-1">Priority</label>
+                  <select
+                    value={issueForm.priority}
+                    onChange={(e) => setIssueForm({ ...issueForm, priority: e.target.value })}
+                    className="w-full bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-200 outline-none"
+                  >
+                    <option value="Critical">Critical</option>
+                    <option value="High">High</option>
+                    <option value="Medium">Medium</option>
+                    <option value="Low">Low</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-600 block mb-1">Due Date</label>
+                  <input
+                    type="date"
+                    value={issueForm.dueDate}
+                    onChange={(e) => setIssueForm({ ...issueForm, dueDate: e.target.value })}
+                    className="w-full bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-200 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIssueModalOpen(false)}
+                  className="px-4 py-2.5 bg-slate-100 text-slate-700 rounded-xl font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 bg-[#3978F6] hover:bg-blue-600 text-white rounded-xl font-semibold"
+                >
+                  Save Issue
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

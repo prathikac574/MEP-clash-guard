@@ -1,0 +1,1029 @@
+import express, { Request, Response, NextFunction } from 'express';
+import { createServer as createViteServer } from 'vite';
+import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
+import { fileURLToPath } from 'url';
+import {
+  extractIfcBufferFromUpload,
+  generateSampleIfcContent,
+  parseIfcModel,
+  type ParsedIfcElement,
+} from './server/ifcService.ts';
+import { detectBoundingBoxClashes, type DetectedClashCandidate } from './server/clashEngine.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.use(express.json({ limit: '60mb' }));
+
+const PORT = 3000;
+const DB_FILE = path.resolve(__dirname, 'database.json');
+const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
+
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+// Signing secret from environment or ephemeral runtime secret
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, keyHex] = storedHash.split(':');
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  const derivedBuf = crypto.scryptSync(password, salt, 64);
+  if (keyBuf.length !== derivedBuf.length) return false;
+  return crypto.timingSafeEqual(keyBuf, derivedBuf);
+}
+
+function signToken(payload: { userId: string; email: string; name: string; role: string }): string {
+  const data = {
+    ...payload,
+    exp: Date.now() + 1000 * 60 * 60 * 24 * 7, // 7 days
+  };
+  const b64 = Buffer.from(JSON.stringify(data)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
+  return `${b64}.${sig}`;
+}
+
+function verifyToken(token: string): { userId: string; email: string; name: string; role: string } | null {
+  if (!token || !token.includes('.')) return null;
+  const [b64, sig] = token.split('.');
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(b64, 'base64url').toString('utf-8'));
+    if (!parsed.exp || Date.now() > parsed.exp) return null;
+    return {
+      userId: parsed.userId,
+      email: parsed.email,
+      name: parsed.name,
+      role: parsed.role,
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface DatabaseSchema {
+  users: Array<{
+    id: string;
+    name: string;
+    email: string;
+    passwordHash: string;
+    role: string;
+    createdAt: string;
+  }>;
+  projects: Array<{
+    id: string;
+    ownerId: string;
+    name: string;
+    description: string;
+    buildingType: string;
+    location: string;
+    clientName: string;
+    startDate: string;
+    status: 'Active' | 'In Review' | 'Completed' | 'Archived';
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  modelVersions: Array<{
+    id: string;
+    projectId: string;
+    ownerId: string;
+    filename: string;
+    safePath: string;
+    fileSize: string;
+    byteSize: number;
+    sha256: string;
+    schema: string;
+    isSample: boolean;
+    status: 'Completed' | 'Failed';
+    elementCount: number;
+    elementsWithGeometry: number;
+    storeys: string[];
+    categorySummary: Record<string, number>;
+    spatialStructure: any;
+    uploadedAt: string;
+  }>;
+  processingJobs: Array<{
+    id: string;
+    projectId: string;
+    modelId: string;
+    ownerId: string;
+    filename: string;
+    stage: string;
+    status: 'Completed' | 'Failed';
+    errorMessage?: string;
+    createdAt: string;
+    completedAt: string;
+  }>;
+  modelElements: Array<
+    ParsedIfcElement & {
+      projectId: string;
+      modelId: string;
+      ownerId: string;
+    }
+  >;
+  clashRuns: Array<{
+    id: string;
+    projectId: string;
+    modelId: string;
+    ownerId: string;
+    eligibleElementsCount: number;
+    pairsEvaluated: number;
+    clashesDetected: number;
+    toleranceMeters: number;
+    method: string;
+    createdAt: string;
+  }>;
+  clashes: DetectedClashCandidate[];
+  issues: Array<{
+    id: string;
+    projectId: string;
+    ownerId: string;
+    clashId: string;
+    title: string;
+    description: string;
+    assignee: string;
+    status: 'Open' | 'In Progress' | 'Resolved';
+    priority: 'Critical' | 'High' | 'Medium' | 'Low';
+    dueDate: string;
+    createdAt: string;
+    updatedAt: string;
+    history: Array<{
+      action: string;
+      by: string;
+      timestamp: string;
+    }>;
+  }>;
+  comments: Array<{
+    id: string;
+    issueId: string;
+    projectId: string;
+    ownerId: string;
+    author: string;
+    text: string;
+    timestamp: string;
+  }>;
+  reports: Array<{
+    id: string;
+    projectId: string;
+    ownerId: string;
+    filename: string;
+    totalClashes: number;
+    totalElements: number;
+    generatedBy: string;
+    createdAt: string;
+  }>;
+  activityLogs: Array<{
+    id: string;
+    ownerId: string;
+    projectId?: string;
+    type: 'project' | 'model' | 'clash' | 'issue' | 'report' | 'auth';
+    message: string;
+    timestamp: string;
+  }>;
+  passwordResets: Array<{
+    email: string;
+    token: string;
+    expiresAt: number;
+  }>;
+}
+
+function buildInitialData(): DatabaseSchema {
+  const now = new Date().toISOString();
+  return {
+    users: [
+      {
+        id: 'usr_demo_1',
+        name: 'Alex Morgan',
+        email: 'alex.morgan@mepclashguard.com',
+        passwordHash: hashPassword('password123'),
+        role: 'BIM Coordinator',
+        createdAt: now,
+      },
+    ],
+    projects: [],
+    modelVersions: [],
+    processingJobs: [],
+    modelElements: [],
+    clashRuns: [],
+    clashes: [],
+    issues: [],
+    comments: [],
+    reports: [],
+    activityLogs: [],
+    passwordResets: [],
+  };
+}
+
+function readDb(): DatabaseSchema {
+  if (!fs.existsSync(DB_FILE)) {
+    const fresh = buildInitialData();
+    fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
+    return fresh;
+  }
+  try {
+    const raw = fs.readFileSync(DB_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    // Upgrade legacy database schema if missing new relational collections or hashed passwords
+    if (!Array.isArray(parsed.modelVersions) || !Array.isArray(parsed.activityLogs) || (parsed.users?.[0] && !parsed.users[0].passwordHash)) {
+      const fresh = buildInitialData();
+      fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
+      return fresh;
+    }
+    return parsed as DatabaseSchema;
+  } catch {
+    const fresh = buildInitialData();
+    fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
+    return fresh;
+  }
+}
+
+function writeDb(data: DatabaseSchema): void {
+  fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+}
+
+function logActivity(
+  db: DatabaseSchema,
+  ownerId: string,
+  type: DatabaseSchema['activityLogs'][number]['type'],
+  message: string,
+  projectId?: string
+): void {
+  db.activityLogs.unshift({
+    id: `act_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    ownerId,
+    projectId,
+    type,
+    message,
+    timestamp: new Date().toISOString(),
+  });
+  if (db.activityLogs.length > 200) {
+    db.activityLogs = db.activityLogs.slice(0, 200);
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+// Ensure db is initialized cleanly on startup
+readDb();
+
+interface AuthedRequest extends Request {
+  authUser?: {
+    userId: string;
+    email: string;
+    name: string;
+    role: string;
+  };
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+  const token = header.slice(7).trim();
+  const decoded = verifyToken(token);
+  if (!decoded) {
+    res.status(401).json({ error: 'Session expired or invalid token. Please sign in again.' });
+    return;
+  }
+  req.authUser = decoded;
+  next();
+}
+
+function safeUserResponse(u: DatabaseSchema['users'][number]) {
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    createdAt: u.createdAt,
+  };
+}
+
+// ================= AUTHENTICATION ROUTES =================
+app.post('/api/auth/register', (req, res) => {
+  const { name, email, password } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanPassword = typeof password === 'string' ? password : '';
+
+  if (cleanName.length < 2 || cleanName.length > 80) {
+    return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Please provide a valid email address.' });
+  }
+  if (cleanPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  }
+
+  const db = readDb();
+  if (db.users.find((u) => u.email.toLowerCase() === cleanEmail)) {
+    return res.status(400).json({ error: 'An account with this email is already registered.' });
+  }
+
+  const newUser = {
+    id: `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    name: cleanName,
+    email: cleanEmail,
+    passwordHash: hashPassword(cleanPassword),
+    role: 'BIM Engineer',
+    createdAt: new Date().toISOString(),
+  };
+
+  db.users.push(newUser);
+  logActivity(db, newUser.id, 'auth', `Account created for ${newUser.name}`);
+  writeDb(db);
+
+  const token = signToken({
+    userId: newUser.id,
+    email: newUser.email,
+    name: newUser.name,
+    role: newUser.role,
+  });
+
+  res.status(201).json({ token, user: safeUserResponse(newUser) });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { email, password } = req.body || {};
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanPassword = typeof password === 'string' ? password : '';
+
+  if (!cleanEmail || !cleanPassword) {
+    return res.status(400).json({ error: 'Email and password are required.' });
+  }
+
+  const db = readDb();
+  const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (!user || !verifyPassword(cleanPassword, user.passwordHash)) {
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+
+  const token = signToken({
+    userId: user.id,
+    email: user.email,
+    name: user.name,
+    role: user.role,
+  });
+
+  res.json({ token, user: safeUserResponse(user) });
+});
+
+app.post('/api/auth/forgot-password', (req, res) => {
+  const { email } = req.body || {};
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (!cleanEmail) {
+    return res.status(400).json({ error: 'Email address is required.' });
+  }
+  const db = readDb();
+  const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (!user) {
+    // Do not leak user existence in production, return generic confirmation
+    return res.json({
+      success: true,
+      message: 'If an account matches that email, a password reset code has been generated.',
+    });
+  }
+  const code = crypto.randomBytes(3).toString('hex').toUpperCase();
+  db.passwordResets = db.passwordResets.filter((r) => r.email !== cleanEmail);
+  db.passwordResets.push({
+    email: cleanEmail,
+    token: code,
+    expiresAt: Date.now() + 1000 * 60 * 15,
+  });
+  writeDb(db);
+
+  res.json({
+    success: true,
+    message: 'Password reset code generated (valid 15 minutes).',
+    prototypeResetCode: code,
+  });
+});
+
+app.post('/api/auth/reset-password', (req, res) => {
+  const { email, code, newPassword } = req.body || {};
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanCode = typeof code === 'string' ? code.trim().toUpperCase() : '';
+  if (!cleanEmail || !cleanCode || typeof newPassword !== 'string' || newPassword.length < 8) {
+    return res.status(400).json({ error: 'Valid email, reset code, and password (8+ chars) are required.' });
+  }
+  const db = readDb();
+  const reset = db.passwordResets.find(
+    (r) => r.email === cleanEmail && r.token === cleanCode && r.expiresAt > Date.now()
+  );
+  if (!reset) {
+    return res.status(400).json({ error: 'Invalid or expired reset code.' });
+  }
+  const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (!user) {
+    return res.status(404).json({ error: 'User account not found.' });
+  }
+  user.passwordHash = hashPassword(newPassword);
+  db.passwordResets = db.passwordResets.filter((r) => r.email !== cleanEmail);
+  writeDb(db);
+  res.json({ success: true, message: 'Password updated successfully. You may now sign in.' });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const user = db.users.find((u) => u.id === req.authUser!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  res.json({ user: safeUserResponse(user) });
+});
+
+// ================= PROJECT ROUTES =================
+app.get('/api/projects', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const userProjects = db.projects
+    .filter((p) => p.ownerId === req.authUser!.userId)
+    .map((p) => ({
+      ...p,
+      modelCount: db.modelVersions.filter((m) => m.projectId === p.id && m.status === 'Completed').length,
+      clashCount: db.clashes.filter((c) => c.projectId === p.id).length,
+      openIssueCount: db.issues.filter((i) => i.projectId === p.id && i.status !== 'Resolved').length,
+    }));
+  res.json(userProjects);
+});
+
+app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
+  const { name, description, buildingType, location, clientName, startDate, status } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  if (cleanName.length < 2 || cleanName.length > 120) {
+    return res.status(400).json({ error: 'Project name must be between 2 and 120 characters.' });
+  }
+
+  const db = readDb();
+  const now = new Date().toISOString();
+  const newProj = {
+    id: `proj_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    ownerId: req.authUser!.userId,
+    name: cleanName,
+    description: typeof description === 'string' ? description.trim().slice(0, 600) : '',
+    buildingType: typeof buildingType === 'string' ? buildingType.trim() : 'Commercial',
+    location: typeof location === 'string' ? location.trim().slice(0, 160) : '',
+    clientName: typeof clientName === 'string' ? clientName.trim().slice(0, 120) : '',
+    startDate: typeof startDate === 'string' && startDate ? startDate : now.slice(0, 10),
+    status: (['Active', 'In Review', 'Completed', 'Archived'].includes(status) ? status : 'Active') as
+      | 'Active'
+      | 'In Review'
+      | 'Completed'
+      | 'Archived',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  db.projects.push(newProj);
+  logActivity(db, req.authUser!.userId, 'project', `Created project "${newProj.name}"`, newProj.id);
+  writeDb(db);
+  res.status(201).json(newProj);
+});
+
+app.get('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const models = db.modelVersions.filter((m) => m.projectId === proj.id && m.ownerId === req.authUser!.userId);
+  const clashes = db.clashes.filter((c) => c.projectId === proj.id && c.ownerId === req.authUser!.userId);
+  const clashRuns = db.clashRuns.filter((r) => r.projectId === proj.id && r.ownerId === req.authUser!.userId);
+  const issues = db.issues
+    .filter((i) => i.projectId === proj.id && i.ownerId === req.authUser!.userId)
+    .map((iss) => ({
+      ...iss,
+      comments: db.comments.filter((c) => c.issueId === iss.id),
+    }));
+  const reports = db.reports.filter((r) => r.projectId === proj.id && r.ownerId === req.authUser!.userId);
+  const jobs = db.processingJobs.filter((j) => j.projectId === proj.id && j.ownerId === req.authUser!.userId);
+
+  res.json({ ...proj, models, clashes, clashRuns, issues, reports, jobs });
+});
+
+app.put('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const { name, description, buildingType, location, clientName, startDate, status } = req.body || {};
+  if (typeof name === 'string' && name.trim().length >= 2) proj.name = name.trim().slice(0, 120);
+  if (typeof description === 'string') proj.description = description.trim().slice(0, 600);
+  if (typeof buildingType === 'string') proj.buildingType = buildingType.trim();
+  if (typeof location === 'string') proj.location = location.trim().slice(0, 160);
+  if (typeof clientName === 'string') proj.clientName = clientName.trim().slice(0, 120);
+  if (typeof startDate === 'string' && startDate) proj.startDate = startDate;
+  if (['Active', 'In Review', 'Completed', 'Archived'].includes(status)) proj.status = status;
+  proj.updatedAt = new Date().toISOString();
+
+  logActivity(db, req.authUser!.userId, 'project', `Updated project "${proj.name}"`, proj.id);
+  writeDb(db);
+  res.json(proj);
+});
+
+app.delete('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const pid = proj.id;
+  db.projects = db.projects.filter((p) => p.id !== pid);
+  db.modelVersions = db.modelVersions.filter((m) => m.projectId !== pid);
+  db.processingJobs = db.processingJobs.filter((j) => j.projectId !== pid);
+  db.modelElements = db.modelElements.filter((e) => e.projectId !== pid);
+  db.clashRuns = db.clashRuns.filter((r) => r.projectId !== pid);
+  db.clashes = db.clashes.filter((c) => c.projectId !== pid);
+  db.issues = db.issues.filter((i) => i.projectId !== pid);
+  db.comments = db.comments.filter((c) => c.projectId !== pid);
+  db.reports = db.reports.filter((r) => r.projectId !== pid);
+
+  logActivity(db, req.authUser!.userId, 'project', `Deleted project "${proj.name}"`);
+  writeDb(db);
+  res.json({ success: true });
+});
+
+// ================= IFC UPLOAD, VALIDATION & PARSING =================
+async function processAndStoreIfcBuffer(params: {
+  db: DatabaseSchema;
+  projectId: string;
+  ownerId: string;
+  filename: string;
+  rawBuffer: Buffer;
+  isSample: boolean;
+}) {
+  const { db, projectId, ownerId, filename, rawBuffer, isSample } = params;
+  const safeBaseName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const jobId = `job_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+  const modelId = `mod_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+  const startedAt = new Date().toISOString();
+
+  try {
+    const { ifcBuffer, sha256 } = await extractIfcBufferFromUpload(rawBuffer, safeBaseName);
+
+    // Check duplicate upload in this project
+    const duplicate = db.modelVersions.find(
+      (m) => m.projectId === projectId && m.ownerId === ownerId && m.sha256 === sha256 && m.status === 'Completed'
+    );
+    if (duplicate) {
+      throw new Error(`Duplicate IFC model detected: "${duplicate.filename}" with identical content already exists in this project.`);
+    }
+
+    // Confine uploaded file safely inside uploads/<projectId>/
+    const projUploadDir = path.resolve(UPLOADS_DIR, path.basename(projectId));
+    if (!projUploadDir.startsWith(UPLOADS_DIR + path.sep)) {
+      throw new Error('Invalid project storage path.');
+    }
+    if (!fs.existsSync(projUploadDir)) {
+      fs.mkdirSync(projUploadDir, { recursive: true });
+    }
+    const storedFilePath = path.resolve(projUploadDir, `${modelId}_${safeBaseName}`);
+    if (!storedFilePath.startsWith(projUploadDir + path.sep)) {
+      throw new Error('Invalid file path.');
+    }
+    fs.writeFileSync(storedFilePath, rawBuffer);
+
+    // Real web-ifc parsing
+    const parsed = await parseIfcModel(ifcBuffer, sha256);
+
+    const newModel = {
+      id: modelId,
+      projectId,
+      ownerId,
+      filename: safeBaseName,
+      safePath: storedFilePath,
+      fileSize: formatBytes(rawBuffer.byteLength),
+      byteSize: rawBuffer.byteLength,
+      sha256,
+      schema: parsed.schema,
+      isSample,
+      status: 'Completed' as const,
+      elementCount: parsed.summary.totalElements,
+      elementsWithGeometry: parsed.summary.elementsWithGeometry,
+      storeys: parsed.storeys,
+      categorySummary: parsed.summary.byCategory,
+      spatialStructure: parsed.spatialStructure,
+      uploadedAt: new Date().toISOString(),
+    };
+
+    db.modelVersions.push(newModel);
+    db.processingJobs.push({
+      id: jobId,
+      projectId,
+      modelId,
+      ownerId,
+      filename: safeBaseName,
+      stage: 'Completed',
+      status: 'Completed',
+      createdAt: startedAt,
+      completedAt: new Date().toISOString(),
+    });
+
+    for (const el of parsed.elements) {
+      db.modelElements.push({
+        ...el,
+        projectId,
+        modelId,
+        ownerId,
+      });
+    }
+
+    logActivity(
+      db,
+      ownerId,
+      'model',
+      `Processed ${isSample ? 'sample ' : ''}IFC model "${safeBaseName}" (${parsed.schema}, ${parsed.summary.totalElements} elements)`,
+      projectId
+    );
+    writeDb(db);
+
+    return { model: newModel, summary: parsed.summary };
+  } catch (err: any) {
+    db.processingJobs.push({
+      id: jobId,
+      projectId,
+      modelId,
+      ownerId,
+      filename: safeBaseName,
+      stage: 'Failed',
+      status: 'Failed',
+      errorMessage: err?.message || 'IFC parsing failed.',
+      createdAt: startedAt,
+      completedAt: new Date().toISOString(),
+    });
+    writeDb(db);
+    throw err;
+  }
+}
+
+app.post('/api/projects/:id/upload', requireAuth, async (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const { filename, fileBase64 } = req.body || {};
+  if (typeof filename !== 'string' || typeof fileBase64 !== 'string' || !fileBase64) {
+    return res.status(400).json({ error: 'A valid IFC file (.ifc or .ifczip) payload is required.' });
+  }
+
+  try {
+    const rawBuffer = Buffer.from(fileBase64, 'base64');
+    const result = await processAndStoreIfcBuffer({
+      db,
+      projectId: proj.id,
+      ownerId: req.authUser!.userId,
+      filename,
+      rawBuffer,
+      isSample: false,
+    });
+    res.status(201).json({ success: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to validate or parse IFC file.' });
+  }
+});
+
+app.post('/api/projects/:id/load-sample', requireAuth, async (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  try {
+    const sampleText = generateSampleIfcContent();
+    const rawBuffer = Buffer.from(sampleText, 'utf-8');
+    const result = await processAndStoreIfcBuffer({
+      db,
+      projectId: proj.id,
+      ownerId: req.authUser!.userId,
+      filename: 'Sample_MEP_Coordination_Demo.ifc',
+      rawBuffer,
+      isSample: true,
+    });
+    res.status(201).json({ success: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to load sample IFC model.' });
+  }
+});
+
+app.get('/api/projects/:id/elements', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const modelId = typeof req.query.modelId === 'string' ? req.query.modelId : null;
+  const elements = db.modelElements.filter(
+    (e) => e.projectId === proj.id && e.ownerId === req.authUser!.userId && (!modelId || e.modelId === modelId)
+  );
+  res.json(elements);
+});
+
+// ================= CLASH DETECTION ENGINE =================
+app.post('/api/models/:id/detect-clashes', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const model = db.modelVersions.find((m) => m.id === req.params.id && m.ownerId === req.authUser!.userId);
+  if (!model) return res.status(404).json({ error: 'Model not found or access denied.' });
+
+  const toleranceMeters =
+    typeof req.body?.toleranceMeters === 'number' && req.body.toleranceMeters >= 0 && req.body.toleranceMeters <= 0.5
+      ? req.body.toleranceMeters
+      : 0.001;
+
+  const elements = db.modelElements.filter(
+    (e) => e.modelId === model.id && e.ownerId === req.authUser!.userId
+  );
+
+  const clashRunId = `run_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+  const detection = detectBoundingBoxClashes({
+    elements,
+    projectId: model.projectId,
+    modelId: model.id,
+    ownerId: req.authUser!.userId,
+    clashRunId,
+    toleranceMeters,
+  });
+
+  // Preserve historical clash runs, store new run + detected clashes
+  const runRecord = {
+    id: clashRunId,
+    projectId: model.projectId,
+    modelId: model.id,
+    ownerId: req.authUser!.userId,
+    eligibleElementsCount: detection.eligibleElementsCount,
+    pairsEvaluated: detection.pairsEvaluated,
+    clashesDetected: detection.clashes.length,
+    toleranceMeters,
+    method: 'Approximate AABB Bounding-Box Overlap',
+    createdAt: new Date().toISOString(),
+  };
+
+  db.clashRuns.push(runRecord);
+  db.clashes.push(...detection.clashes);
+
+  logActivity(
+    db,
+    req.authUser!.userId,
+    'clash',
+    `Clash run on "${model.filename}" evaluated ${detection.pairsEvaluated} MEP pairs and found ${detection.clashes.length} potential clash candidates`,
+    model.projectId
+  );
+  writeDb(db);
+
+  res.status(201).json({
+    success: true,
+    run: runRecord,
+    count: detection.clashes.length,
+    clashes: detection.clashes,
+  });
+});
+
+app.get('/api/projects/:id/clashes', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const clashes = db.clashes.filter((c) => c.projectId === proj.id && c.ownerId === req.authUser!.userId);
+  res.json(clashes);
+});
+
+app.put('/api/clashes/:id', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const clash = db.clashes.find((c) => c.id === req.params.id && c.ownerId === req.authUser!.userId);
+  if (!clash) return res.status(404).json({ error: 'Clash not found or access denied.' });
+
+  const { status, severity } = req.body || {};
+  if (['Open', 'In Progress', 'Resolved', 'Ignored'].includes(status)) {
+    clash.status = status;
+  }
+  if (['Critical', 'High', 'Medium', 'Low'].includes(severity)) {
+    clash.severity = severity;
+  }
+
+  logActivity(db, req.authUser!.userId, 'clash', `Updated clash ${clash.id} status to ${clash.status}`, clash.projectId);
+  writeDb(db);
+  res.json(clash);
+});
+
+// ================= ISSUE MANAGEMENT =================
+app.get('/api/projects/:id/issues', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const issues = db.issues
+    .filter((i) => i.projectId === proj.id && i.ownerId === req.authUser!.userId)
+    .map((iss) => ({
+      ...iss,
+      comments: db.comments.filter((c) => c.issueId === iss.id),
+    }));
+  res.json(issues);
+});
+
+app.post('/api/issues', requireAuth, (req: AuthedRequest, res) => {
+  const { projectId, clashId, title, description, assignee, priority, dueDate } = req.body || {};
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === projectId && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const cleanTitle = typeof title === 'string' ? title.trim() : '';
+  if (cleanTitle.length < 3) {
+    return res.status(400).json({ error: 'Issue title must be at least 3 characters.' });
+  }
+
+  const now = new Date().toISOString();
+  const newIssue = {
+    id: `ISS-${Date.now().toString(36).toUpperCase()}`,
+    projectId: proj.id,
+    ownerId: req.authUser!.userId,
+    clashId: typeof clashId === 'string' ? clashId : '',
+    title: cleanTitle.slice(0, 160),
+    description: typeof description === 'string' ? description.trim().slice(0, 800) : '',
+    assignee: typeof assignee === 'string' && assignee.trim() ? assignee.trim() : 'Unassigned',
+    status: 'Open' as const,
+    priority: (['Critical', 'High', 'Medium', 'Low'].includes(priority) ? priority : 'Medium') as
+      | 'Critical'
+      | 'High'
+      | 'Medium'
+      | 'Low',
+    dueDate: typeof dueDate === 'string' && dueDate ? dueDate : now.slice(0, 10),
+    createdAt: now,
+    updatedAt: now,
+    history: [
+      {
+        action: 'Issue created with status Open',
+        by: req.authUser!.name,
+        timestamp: now,
+      },
+    ],
+  };
+
+  db.issues.push(newIssue);
+  logActivity(db, req.authUser!.userId, 'issue', `Created issue "${newIssue.title}"`, proj.id);
+  writeDb(db);
+  res.status(201).json({ ...newIssue, comments: [] });
+});
+
+app.put('/api/issues/:id', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const iss = db.issues.find((i) => i.id === req.params.id && i.ownerId === req.authUser!.userId);
+  if (!iss) return res.status(404).json({ error: 'Issue not found or access denied.' });
+
+  const { status, assignee, priority, description, title } = req.body || {};
+  const now = new Date().toISOString();
+  const changes: string[] = [];
+
+  if (['Open', 'In Progress', 'Resolved'].includes(status) && status !== iss.status) {
+    changes.push(`Status changed from ${iss.status} to ${status}`);
+    iss.status = status;
+  }
+  if (typeof assignee === 'string' && assignee.trim() && assignee.trim() !== iss.assignee) {
+    changes.push(`Assigned to ${assignee.trim()}`);
+    iss.assignee = assignee.trim();
+  }
+  if (['Critical', 'High', 'Medium', 'Low'].includes(priority) && priority !== iss.priority) {
+    changes.push(`Priority changed to ${priority}`);
+    iss.priority = priority;
+  }
+  if (typeof title === 'string' && title.trim().length >= 3) iss.title = title.trim().slice(0, 160);
+  if (typeof description === 'string') iss.description = description.trim().slice(0, 800);
+
+  iss.updatedAt = now;
+  if (changes.length > 0) {
+    iss.history.push({
+      action: changes.join('; '),
+      by: req.authUser!.name,
+      timestamp: now,
+    });
+    logActivity(db, req.authUser!.userId, 'issue', `Updated issue ${iss.id}: ${changes.join(', ')}`, iss.projectId);
+  }
+
+  writeDb(db);
+  res.json({ ...iss, comments: db.comments.filter((c) => c.issueId === iss.id) });
+});
+
+app.post('/api/issues/:id/comments', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const iss = db.issues.find((i) => i.id === req.params.id && i.ownerId === req.authUser!.userId);
+  if (!iss) return res.status(404).json({ error: 'Issue not found or access denied.' });
+
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'Comment text cannot be empty.' });
+
+  const now = new Date().toISOString();
+  const comment = {
+    id: `cm_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    issueId: iss.id,
+    projectId: iss.projectId,
+    ownerId: req.authUser!.userId,
+    author: req.authUser!.name,
+    text: text.slice(0, 1000),
+    timestamp: now,
+  };
+  db.comments.push(comment);
+  iss.history.push({
+    action: 'Added coordination comment',
+    by: req.authUser!.name,
+    timestamp: now,
+  });
+  iss.updatedAt = now;
+
+  logActivity(db, req.authUser!.userId, 'issue', `Commented on issue ${iss.id}`, iss.projectId);
+  writeDb(db);
+  res.status(201).json(comment);
+});
+
+// ================= REPORT HISTORY =================
+app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
+  const { projectId, filename, totalClashes, totalElements } = req.body || {};
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === projectId && p.ownerId === req.authUser!.userId);
+  if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
+
+  const record = {
+    id: `rep_${Date.now()}`,
+    projectId: proj.id,
+    ownerId: req.authUser!.userId,
+    filename: typeof filename === 'string' ? filename : 'MEP_ClashGuard_Report.pdf',
+    totalClashes: Number(totalClashes) || 0,
+    totalElements: Number(totalElements) || 0,
+    generatedBy: req.authUser!.name,
+    createdAt: new Date().toISOString(),
+  };
+  db.reports.unshift(record);
+  logActivity(db, req.authUser!.userId, 'report', `Generated PDF report "${record.filename}"`, proj.id);
+  writeDb(db);
+  res.status(201).json(record);
+});
+
+// ================= DASHBOARD STATS =================
+app.get('/api/dashboard/stats', requireAuth, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const uid = req.authUser!.userId;
+
+  const userProjects = db.projects.filter((p) => p.ownerId === uid);
+  const userModels = db.modelVersions.filter((m) => m.ownerId === uid && m.status === 'Completed');
+  const userClashes = db.clashes.filter((c) => c.ownerId === uid);
+  const userIssues = db.issues.filter((i) => i.ownerId === uid);
+  const userActivities = db.activityLogs.filter((a) => a.ownerId === uid).slice(0, 12);
+
+  const severityDistribution = [
+    { name: 'Critical', count: userClashes.filter((c) => c.severity === 'Critical').length, fill: '#dc2626' },
+    { name: 'High', count: userClashes.filter((c) => c.severity === 'High').length, fill: '#E64B5B' },
+    { name: 'Medium', count: userClashes.filter((c) => c.severity === 'Medium').length, fill: '#F5A623' },
+    { name: 'Low', count: userClashes.filter((c) => c.severity === 'Low').length, fill: '#19A974' },
+  ];
+
+  const projectStatusOverview = [
+    { name: 'Active', count: userProjects.filter((p) => p.status === 'Active').length, fill: '#3978F6' },
+    { name: 'In Review', count: userProjects.filter((p) => p.status === 'In Review').length, fill: '#20C8E8' },
+    { name: 'Completed', count: userProjects.filter((p) => p.status === 'Completed').length, fill: '#19A974' },
+    { name: 'Archived', count: userProjects.filter((p) => p.status === 'Archived').length, fill: '#64748b' },
+  ];
+
+  res.json({
+    totalProjects: userProjects.length,
+    totalModels: userModels.length,
+    totalClashes: userClashes.length,
+    openIssues: userIssues.filter((i) => i.status !== 'Resolved').length,
+    resolvedIssues: userIssues.filter((i) => i.status === 'Resolved').length,
+    severityDistribution,
+    projectStatusOverview,
+    recentProjects: userProjects.slice(-5).reverse(),
+    recentClashes: userClashes.slice(-5).reverse(),
+    recentActivities: userActivities,
+  });
+});
+
+// Vite middleware for development / static serving in production
+if (process.env.NODE_ENV !== 'production') {
+  const vite = await createViteServer({
+    server: { middlewareMode: true, hmr: false },
+  });
+  app.use(vite.middlewares);
+} else {
+  const distPath = path.resolve(__dirname, 'dist');
+  app.use(express.static(distPath));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(distPath, 'index.html'));
+  });
+}
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`MEP ClashGuard server running at http://localhost:${PORT}`);
+});

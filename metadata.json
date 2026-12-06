@@ -1,0 +1,6 @@
+{
+  "name": "MEP ClashGuard",
+  "description": "Advanced BIM Clash Detection & Coordination Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

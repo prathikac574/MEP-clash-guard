@@ -1,0 +1,55 @@
+{
+  "users": [
+    {
+      "id": "usr_demo_1",
+      "name": "Alex Morgan",
+      "email": "alex.morgan@mepclashguard.com",
+      "passwordHash": "64e74de87431f20bf8943ee0c7449dd1:c120877f1e7e202205b8f6ca4d774da1991f244e5f36e7011b2e794e3a3723769716b7f5292c10b97da34d8cb5c6411d0841469df4f1bed81d6e7f4abe71b1de",
+      "role": "BIM Coordinator",
+      "createdAt": "2026-12-06T06:13:15.033Z"
+    }
+  ],
+  "projects": [],
+  "modelVersions": [],
+  "processingJobs": [],
+  "modelElements": [],
+  "clashRuns": [],
+  "clashes": [],
+  "issues": [],
+  "comments": [],
+  "reports": [],
+  "activityLogs": [
+    {
+      "id": "act_1796537599752_84da",
+      "ownerId": "usr_demo_1",
+      "type": "project",
+      "message": "Deleted project \"Smoke Test Tower\"",
+      "timestamp": "2026-12-06T06:13:19.752Z"
+    },
+    {
+      "id": "act_1796537599740_53c0",
+      "ownerId": "usr_demo_1",
+      "projectId": "proj_1796537599613_b248",
+      "type": "clash",
+      "message": "Clash run on \"Sample_MEP_Coordination_Demo.ifc\" evaluated 6 MEP pairs and found 3 potential clash candidates",
+      "timestamp": "2026-12-06T06:13:19.740Z"
+    },
+    {
+      "id": "act_1796537599732_5d04",
+      "ownerId": "usr_demo_1",
+      "projectId": "proj_1796537599613_b248",
+      "type": "model",
+      "message": "Processed sample IFC model \"Sample_MEP_Coordination_Demo.ifc\" (IFC4, 7 elements)",
+      "timestamp": "2026-12-06T06:13:19.732Z"
+    },
+    {
+      "id": "act_1796537599613_2c85",
+      "ownerId": "usr_demo_1",
+      "projectId": "proj_1796537599613_b248",
+      "type": "project",
+      "message": "Created project \"Smoke Test Tower\"",
+      "timestamp": "2026-12-06T06:13:19.613Z"
+    }
+  ],
+  "passwordResets": []
+}
