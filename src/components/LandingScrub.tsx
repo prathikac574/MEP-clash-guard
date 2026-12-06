@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { BrandLogo } from './BrandLogo';
 
 interface LandingScrubProps {
   isAuthenticated: boolean;
@@ -278,10 +279,7 @@ export const LandingScrub: React.FC<LandingScrubProps> = ({
 
       <header className="chrome">
         <button type="button" className="mark" onClick={() => scrollToSection(0)}>
-          <span className="mark-star" aria-hidden="true">
-            &#10037;
-          </span>
-          &nbsp;MEP ClashGuard
+          <BrandLogo variant="inline" />
         </button>
         <nav className="nav">
           <button type="button" onClick={() => scrollToSection(0.45)}>

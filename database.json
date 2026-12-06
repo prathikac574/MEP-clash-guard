@@ -6,7 +6,17 @@
       "email": "alex.morgan@mepclashguard.com",
       "passwordHash": "64e74de87431f20bf8943ee0c7449dd1:c120877f1e7e202205b8f6ca4d774da1991f244e5f36e7011b2e794e3a3723769716b7f5292c10b97da34d8cb5c6411d0841469df4f1bed81d6e7f4abe71b1de",
       "role": "BIM Coordinator",
-      "createdAt": "2026-12-06T06:13:15.033Z"
+      "createdAt": "2026-12-06T06:13:15.033Z",
+      "status": "Active"
+    },
+    {
+      "id": "usr_adm_1796547417708_5ae0ad",
+      "name": "System Administrator",
+      "email": "admin1415@gmail.com",
+      "passwordHash": "21b937acebd04512daccccd25bc91bde:d26d55973f6890c60007ac8189c972beb81a52c5b6d241e7ffbcc9a9139f4e70ec3bc0e928a70c2df6cf64f3bb8c2d454e00982ecce8d82ec606e1f6e04693dc",
+      "role": "Admin",
+      "status": "Active",
+      "createdAt": "2026-12-06T08:56:57.709Z"
     }
   ],
   "projects": [],
@@ -19,6 +29,13 @@
   "comments": [],
   "reports": [],
   "activityLogs": [
+    {
+      "id": "act_1796547417711_init",
+      "ownerId": "usr_adm_1796547417708_5ae0ad",
+      "type": "admin",
+      "message": "Initial Administrator account provisioned (admin1415@gmail.com)",
+      "timestamp": "2026-12-06T08:56:57.711Z"
+    },
     {
       "id": "act_1796537599752_84da",
       "ownerId": "usr_demo_1",
@@ -51,5 +68,47 @@
       "timestamp": "2026-12-06T06:13:19.613Z"
     }
   ],
-  "passwordResets": []
+  "passwordResets": [],
+  "rolePermissions": {
+    "Admin": {
+      "admin.dashboard": true,
+      "users.manage": true,
+      "projects.view_all": true,
+      "projects.manage_own": true,
+      "models.upload": true,
+      "clashes.detect": true,
+      "issues.manage": true,
+      "reports.export": true,
+      "settings.manage": true
+    },
+    "BIM Coordinator": {
+      "admin.dashboard": false,
+      "users.manage": false,
+      "projects.view_all": false,
+      "projects.manage_own": true,
+      "models.upload": true,
+      "clashes.detect": true,
+      "issues.manage": true,
+      "reports.export": true,
+      "settings.manage": false
+    },
+    "BIM Engineer": {
+      "admin.dashboard": false,
+      "users.manage": false,
+      "projects.view_all": false,
+      "projects.manage_own": true,
+      "models.upload": true,
+      "clashes.detect": true,
+      "issues.manage": true,
+      "reports.export": true,
+      "settings.manage": false
+    }
+  },
+  "systemSettings": {
+    "defaultToleranceMm": 1,
+    "maxUploadSizeMb": 50,
+    "allowSelfRegistration": true,
+    "maintenanceBanner": "",
+    "logRetentionLimit": 300
+  }
 }

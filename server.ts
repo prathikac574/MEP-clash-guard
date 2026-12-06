@@ -84,6 +84,7 @@ interface DatabaseSchema {
     email: string;
     passwordHash: string;
     role: string;
+    status?: 'Active' | 'Suspended';
     createdAt: string;
   }>;
   projects: Array<{
@@ -192,7 +193,7 @@ interface DatabaseSchema {
     id: string;
     ownerId: string;
     projectId?: string;
-    type: 'project' | 'model' | 'clash' | 'issue' | 'report' | 'auth';
+    type: 'project' | 'model' | 'clash' | 'issue' | 'report' | 'auth' | 'admin';
     message: string;
     timestamp: string;
   }>;
@@ -201,6 +202,62 @@ interface DatabaseSchema {
     token: string;
     expiresAt: number;
   }>;
+  rolePermissions?: Record<string, Record<string, boolean>>;
+  systemSettings?: {
+    defaultToleranceMm: number;
+    maxUploadSizeMb: number;
+    allowSelfRegistration: boolean;
+    maintenanceBanner: string;
+    logRetentionLimit: number;
+  };
+}
+
+function defaultRolePermissions(): Record<string, Record<string, boolean>> {
+  return {
+    Admin: {
+      'admin.dashboard': true,
+      'users.manage': true,
+      'projects.view_all': true,
+      'projects.manage_own': true,
+      'models.upload': true,
+      'clashes.detect': true,
+      'issues.manage': true,
+      'reports.export': true,
+      'settings.manage': true,
+    },
+    'BIM Coordinator': {
+      'admin.dashboard': false,
+      'users.manage': false,
+      'projects.view_all': false,
+      'projects.manage_own': true,
+      'models.upload': true,
+      'clashes.detect': true,
+      'issues.manage': true,
+      'reports.export': true,
+      'settings.manage': false,
+    },
+    'BIM Engineer': {
+      'admin.dashboard': false,
+      'users.manage': false,
+      'projects.view_all': false,
+      'projects.manage_own': true,
+      'models.upload': true,
+      'clashes.detect': true,
+      'issues.manage': true,
+      'reports.export': true,
+      'settings.manage': false,
+    },
+  };
+}
+
+function defaultSystemSettings() {
+  return {
+    defaultToleranceMm: 1,
+    maxUploadSizeMb: 50,
+    allowSelfRegistration: true,
+    maintenanceBanner: '',
+    logRetentionLimit: 300,
+  };
 }
 
 function buildInitialData(): DatabaseSchema {
@@ -213,6 +270,7 @@ function buildInitialData(): DatabaseSchema {
         email: 'alex.morgan@mepclashguard.com',
         passwordHash: hashPassword('password123'),
         role: 'BIM Coordinator',
+        status: 'Active',
         createdAt: now,
       },
     ],
@@ -227,6 +285,8 @@ function buildInitialData(): DatabaseSchema {
     reports: [],
     activityLogs: [],
     passwordResets: [],
+    rolePermissions: defaultRolePermissions(),
+    systemSettings: defaultSystemSettings(),
   };
 }
 
@@ -245,7 +305,26 @@ function readDb(): DatabaseSchema {
       fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
       return fresh;
     }
-    return parsed as DatabaseSchema;
+    const db = parsed as DatabaseSchema;
+    let mutated = false;
+    for (const u of db.users) {
+      if (!u.status) {
+        u.status = 'Active';
+        mutated = true;
+      }
+    }
+    if (!db.rolePermissions) {
+      db.rolePermissions = defaultRolePermissions();
+      mutated = true;
+    }
+    if (!db.systemSettings) {
+      db.systemSettings = defaultSystemSettings();
+      mutated = true;
+    }
+    if (mutated) {
+      fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+    }
+    return db;
   } catch {
     const fresh = buildInitialData();
     fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
@@ -272,8 +351,9 @@ function logActivity(
     message,
     timestamp: new Date().toISOString(),
   });
-  if (db.activityLogs.length > 200) {
-    db.activityLogs = db.activityLogs.slice(0, 200);
+  const retention = Math.min(Math.max(db.systemSettings?.logRetentionLimit || 300, 50), 1000);
+  if (db.activityLogs.length > retention) {
+    db.activityLogs = db.activityLogs.slice(0, retention);
   }
 }
 
@@ -283,8 +363,72 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function safeUnlinkUploadedFile(filePath?: string): void {
+  if (!filePath) return;
+  try {
+    const resolved = path.resolve(filePath);
+    if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch {
+    // Ignore cleanup failures
+  }
+}
+
 // Ensure db is initialized cleanly on startup
 readDb();
+
+function normalizeEnvVal(val?: string): string {
+  const trimmed = (val || '').trim().replace(/^["'](.*)["']$/, '$1').trim();
+  if (!trimmed || trimmed.startsWith('MY_') || trimmed.startsWith('#') || trimmed === 'undefined' || trimmed === 'null') {
+    return '';
+  }
+  return trimmed;
+}
+
+// Optional server-side environment admin provisioning (no hardcoded credentials)
+function ensureEnvAdminProvisioned(): void {
+  const envEmail = normalizeEnvVal(process.env.ADMIN_EMAIL).toLowerCase();
+  const envPassword = normalizeEnvVal(process.env.ADMIN_PASSWORD);
+  if (!envEmail || envPassword.length < 8) return;
+
+  const db = readDb();
+  const existing = db.users.find((u) => u.email.toLowerCase() === envEmail);
+  if (existing) {
+    let changed = false;
+    if (existing.role !== 'Admin') {
+      existing.role = 'Admin';
+      changed = true;
+    }
+    if (existing.status === 'Suspended') {
+      existing.status = 'Active';
+      changed = true;
+    }
+    if (!verifyPassword(envPassword, existing.passwordHash)) {
+      existing.passwordHash = hashPassword(envPassword);
+      changed = true;
+    }
+    if (changed) {
+      logActivity(db, existing.id, 'admin', `Synchronized server-configured Admin account (${existing.email})`);
+      writeDb(db);
+    }
+    return;
+  }
+
+  const adminUser = {
+    id: `usr_adm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    name: 'System Administrator',
+    email: envEmail,
+    passwordHash: hashPassword(envPassword),
+    role: 'Admin',
+    status: 'Active' as const,
+    createdAt: new Date().toISOString(),
+  };
+  db.users.push(adminUser);
+  logActivity(db, adminUser.id, 'admin', `Provisioned server-configured Admin account (${adminUser.email})`);
+  writeDb(db);
+}
+ensureEnvAdminProvisioned();
 
 interface AuthedRequest extends Request {
   authUser?: {
@@ -307,7 +451,31 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Session expired or invalid token. Please sign in again.' });
     return;
   }
-  req.authUser = decoded;
+  // Always verify live user record and role from the server database
+  const db = readDb();
+  const liveUser = db.users.find((u) => u.id === decoded.userId);
+  if (!liveUser) {
+    res.status(401).json({ error: 'Account no longer exists. Please sign in again.' });
+    return;
+  }
+  if (liveUser.status === 'Suspended') {
+    res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+    return;
+  }
+  req.authUser = {
+    userId: liveUser.id,
+    email: liveUser.email,
+    name: liveUser.name,
+    role: liveUser.role,
+  };
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.authUser || req.authUser.role !== 'Admin') {
+    res.status(403).json({ error: 'Access Denied — Administrator Permission Required' });
+    return;
+  }
   next();
 }
 
@@ -317,12 +485,96 @@ function safeUserResponse(u: DatabaseSchema['users'][number]) {
     name: u.name,
     email: u.email,
     role: u.role,
+    status: u.status || 'Active',
     createdAt: u.createdAt,
   };
 }
 
+function getConfiguredPasscode(): string {
+  return normalizeEnvVal(process.env.ADMIN_BOOTSTRAP_PASSCODE);
+}
+
 // ================= AUTHENTICATION ROUTES =================
+app.get('/api/auth/admin-status', (_req, res) => {
+  const db = readDb();
+  const adminConfigured = db.users.some((u) => u.role === 'Admin' && u.status !== 'Suspended');
+  const requiresPasscode = Boolean(getConfiguredPasscode());
+  res.json({
+    adminConfigured,
+    requiresPasscode,
+    allowSelfRegistration: db.systemSettings?.allowSelfRegistration ?? true,
+    maintenanceBanner: db.systemSettings?.maintenanceBanner || '',
+    defaultToleranceMm: db.systemSettings?.defaultToleranceMm ?? 1,
+  });
+});
+
+app.post('/api/auth/setup-admin', (req, res) => {
+  const { name, email, password, passcode } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanPassword = typeof password === 'string' ? password : '';
+  const providedPasscode = typeof passcode === 'string' ? passcode.trim() : '';
+
+  if (cleanName.length < 2 || cleanName.length > 80) {
+    return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Please provide a valid email address.' });
+  }
+  if (cleanPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  }
+
+  const db = readDb();
+  const envPasscode = getConfiguredPasscode();
+  const hasAdmin = db.users.some((u) => u.role === 'Admin');
+
+  if (envPasscode) {
+    const a = Buffer.from(providedPasscode);
+    const b = Buffer.from(envPasscode);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(403).json({ error: 'Invalid administrator setup passcode.' });
+    }
+  } else if (hasAdmin) {
+    return res.status(403).json({
+      error: 'Administrator setup is locked. An administrator account already exists.',
+    });
+  }
+
+  if (db.users.find((u) => u.email.toLowerCase() === cleanEmail)) {
+    return res.status(400).json({ error: 'An account with this email is already registered.' });
+  }
+
+  const adminUser = {
+    id: `usr_adm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    name: cleanName,
+    email: cleanEmail,
+    passwordHash: hashPassword(cleanPassword),
+    role: 'Admin',
+    status: 'Active' as const,
+    createdAt: new Date().toISOString(),
+  };
+
+  db.users.push(adminUser);
+  logActivity(db, adminUser.id, 'admin', `Administrator account initialized for ${adminUser.email}`);
+  writeDb(db);
+
+  const token = signToken({
+    userId: adminUser.id,
+    email: adminUser.email,
+    name: adminUser.name,
+    role: adminUser.role,
+  });
+
+  res.status(201).json({ token, user: safeUserResponse(adminUser) });
+});
+
 app.post('/api/auth/register', (req, res) => {
+  const db = readDb();
+  if (db.systemSettings && !db.systemSettings.allowSelfRegistration) {
+    return res.status(403).json({ error: 'Self-registration is currently disabled by the system administrator.' });
+  }
+
   const { name, email, password } = req.body || {};
   const cleanName = typeof name === 'string' ? name.trim() : '';
   const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
@@ -338,7 +590,6 @@ app.post('/api/auth/register', (req, res) => {
     return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
   }
 
-  const db = readDb();
   if (db.users.find((u) => u.email.toLowerCase() === cleanEmail)) {
     return res.status(400).json({ error: 'An account with this email is already registered.' });
   }
@@ -349,6 +600,7 @@ app.post('/api/auth/register', (req, res) => {
     email: cleanEmail,
     passwordHash: hashPassword(cleanPassword),
     role: 'BIM Engineer',
+    status: 'Active' as const,
     createdAt: new Date().toISOString(),
   };
 
@@ -377,8 +629,20 @@ app.post('/api/auth/login', (req, res) => {
 
   const db = readDb();
   const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
-  if (!user || !verifyPassword(cleanPassword, user.passwordHash)) {
+  if (!user) {
+    const hasAdmin = db.users.some((u) => u.role === 'Admin');
+    if (!hasAdmin && cleanEmail.startsWith('admin')) {
+      return res.status(401).json({
+        error: 'Administrator account has not been provisioned yet. Complete First-Run Admin Setup below or configure ADMIN_EMAIL / ADMIN_PASSWORD.',
+      });
+    }
     return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+  if (!verifyPassword(cleanPassword, user.passwordHash)) {
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+  if (user.status === 'Suspended') {
+    return res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
   }
 
   const token = signToken({
@@ -502,20 +766,21 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
 
 app.get('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
   const db = readDb();
-  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  const isAdmin = req.authUser!.role === 'Admin';
+  const proj = db.projects.find((p) => p.id === req.params.id && (p.ownerId === req.authUser!.userId || isAdmin));
   if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
 
-  const models = db.modelVersions.filter((m) => m.projectId === proj.id && m.ownerId === req.authUser!.userId);
-  const clashes = db.clashes.filter((c) => c.projectId === proj.id && c.ownerId === req.authUser!.userId);
-  const clashRuns = db.clashRuns.filter((r) => r.projectId === proj.id && r.ownerId === req.authUser!.userId);
+  const models = db.modelVersions.filter((m) => m.projectId === proj.id);
+  const clashes = db.clashes.filter((c) => c.projectId === proj.id);
+  const clashRuns = db.clashRuns.filter((r) => r.projectId === proj.id);
   const issues = db.issues
-    .filter((i) => i.projectId === proj.id && i.ownerId === req.authUser!.userId)
+    .filter((i) => i.projectId === proj.id)
     .map((iss) => ({
       ...iss,
       comments: db.comments.filter((c) => c.issueId === iss.id),
     }));
-  const reports = db.reports.filter((r) => r.projectId === proj.id && r.ownerId === req.authUser!.userId);
-  const jobs = db.processingJobs.filter((j) => j.projectId === proj.id && j.ownerId === req.authUser!.userId);
+  const reports = db.reports.filter((r) => r.projectId === proj.id);
+  const jobs = db.processingJobs.filter((j) => j.projectId === proj.id);
 
   res.json({ ...proj, models, clashes, clashRuns, issues, reports, jobs });
 });
@@ -686,6 +951,12 @@ app.post('/api/projects/:id/upload', requireAuth, async (req: AuthedRequest, res
 
   try {
     const rawBuffer = Buffer.from(fileBase64, 'base64');
+    const maxBytes = (db.systemSettings?.maxUploadSizeMb || 50) * 1024 * 1024;
+    if (rawBuffer.byteLength > maxBytes) {
+      return res.status(400).json({
+        error: `File exceeds the administrator maximum upload limit of ${db.systemSettings?.maxUploadSizeMb || 50} MB.`,
+      });
+    }
     const result = await processAndStoreIfcBuffer({
       db,
       projectId: proj.id,
@@ -724,12 +995,13 @@ app.post('/api/projects/:id/load-sample', requireAuth, async (req: AuthedRequest
 
 app.get('/api/projects/:id/elements', requireAuth, (req: AuthedRequest, res) => {
   const db = readDb();
-  const proj = db.projects.find((p) => p.id === req.params.id && p.ownerId === req.authUser!.userId);
+  const isAdmin = req.authUser!.role === 'Admin';
+  const proj = db.projects.find((p) => p.id === req.params.id && (p.ownerId === req.authUser!.userId || isAdmin));
   if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
 
   const modelId = typeof req.query.modelId === 'string' ? req.query.modelId : null;
   const elements = db.modelElements.filter(
-    (e) => e.projectId === proj.id && e.ownerId === req.authUser!.userId && (!modelId || e.modelId === modelId)
+    (e) => e.projectId === proj.id && (!modelId || e.modelId === modelId)
   );
   res.json(elements);
 });
@@ -1008,6 +1280,406 @@ app.get('/api/dashboard/stats', requireAuth, (req: AuthedRequest, res) => {
     recentClashes: userClashes.slice(-5).reverse(),
     recentActivities: userActivities,
   });
+});
+
+// ================= ADMIN PANEL ROUTES (SERVER-SIDE RBAC ENFORCED) =================
+app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, res) => {
+  const db = readDb();
+  const userById = new Map(db.users.map((u) => [u.id, u]));
+  const projectById = new Map(db.projects.map((p) => [p.id, p]));
+
+  const totalStorageBytes = db.modelVersions.reduce((acc, m) => acc + (m.byteSize || 0), 0);
+
+  const severityDistribution = [
+    { name: 'Critical', count: db.clashes.filter((c) => c.severity === 'Critical').length, fill: '#dc2626' },
+    { name: 'High', count: db.clashes.filter((c) => c.severity === 'High').length, fill: '#E64B5B' },
+    { name: 'Medium', count: db.clashes.filter((c) => c.severity === 'Medium').length, fill: '#F5A623' },
+    { name: 'Low', count: db.clashes.filter((c) => c.severity === 'Low').length, fill: '#19A974' },
+  ];
+
+  const projectStatusOverview = [
+    { name: 'Active', count: db.projects.filter((p) => p.status === 'Active').length, fill: '#3978F6' },
+    { name: 'In Review', count: db.projects.filter((p) => p.status === 'In Review').length, fill: '#20C8E8' },
+    { name: 'Completed', count: db.projects.filter((p) => p.status === 'Completed').length, fill: '#19A974' },
+    { name: 'Archived', count: db.projects.filter((p) => p.status === 'Archived').length, fill: '#64748b' },
+  ];
+
+  const projectClashBreakdown = db.projects.slice(0, 8).map((p) => ({
+    name: p.name.length > 16 ? `${p.name.slice(0, 14)}..` : p.name,
+    clashes: db.clashes.filter((c) => c.projectId === p.id).length,
+    issues: db.issues.filter((i) => i.projectId === p.id).length,
+  }));
+
+  res.json({
+    kpis: {
+      totalUsers: db.users.length,
+      activeUsers: db.users.filter((u) => u.status !== 'Suspended').length,
+      suspendedUsers: db.users.filter((u) => u.status === 'Suspended').length,
+      adminCount: db.users.filter((u) => u.role === 'Admin').length,
+      totalProjects: db.projects.length,
+      totalModels: db.modelVersions.length,
+      completedModels: db.modelVersions.filter((m) => m.status === 'Completed').length,
+      failedJobs: db.processingJobs.filter((j) => j.status === 'Failed').length,
+      totalElements: db.modelElements.length,
+      totalClashes: db.clashes.length,
+      openClashes: db.clashes.filter((c) => c.status === 'Open').length,
+      criticalClashes: db.clashes.filter((c) => c.severity === 'Critical' || c.severity === 'High').length,
+      totalIssues: db.issues.length,
+      openIssues: db.issues.filter((i) => i.status !== 'Resolved').length,
+      resolvedIssues: db.issues.filter((i) => i.status === 'Resolved').length,
+      totalReports: db.reports.length,
+      totalStorageBytes,
+      totalStorageFormatted: formatBytes(totalStorageBytes),
+    },
+    charts: {
+      severityDistribution,
+      projectStatusOverview,
+      projectClashBreakdown,
+    },
+    users: db.users.map((u) => ({
+      ...safeUserResponse(u),
+      projectCount: db.projects.filter((p) => p.ownerId === u.id).length,
+      modelCount: db.modelVersions.filter((m) => m.ownerId === u.id).length,
+    })),
+    projects: db.projects.map((p) => {
+      const owner = userById.get(p.ownerId);
+      return {
+        ...p,
+        ownerName: owner?.name || 'Unknown User',
+        ownerEmail: owner?.email || '',
+        modelCount: db.modelVersions.filter((m) => m.projectId === p.id).length,
+        clashCount: db.clashes.filter((c) => c.projectId === p.id).length,
+        openIssueCount: db.issues.filter((i) => i.projectId === p.id && i.status !== 'Resolved').length,
+      };
+    }),
+    models: db.modelVersions.map((m) => ({
+      id: m.id,
+      projectId: m.projectId,
+      projectName: projectById.get(m.projectId)?.name || 'Deleted Project',
+      ownerName: userById.get(m.ownerId)?.name || 'Unknown',
+      filename: m.filename,
+      fileSize: m.fileSize,
+      byteSize: m.byteSize,
+      schema: m.schema,
+      isSample: m.isSample,
+      status: m.status,
+      elementCount: m.elementCount,
+      elementsWithGeometry: m.elementsWithGeometry,
+      storeys: m.storeys,
+      uploadedAt: m.uploadedAt,
+    })),
+    processingJobs: db.processingJobs.map((j) => ({
+      ...j,
+      projectName: projectById.get(j.projectId)?.name || 'Deleted Project',
+      ownerName: userById.get(j.ownerId)?.name || 'Unknown',
+    })),
+    clashes: db.clashes.map((c) => ({
+      ...c,
+      projectName: projectById.get(c.projectId)?.name || 'Deleted Project',
+    })),
+    issues: db.issues.map((iss) => ({
+      ...iss,
+      projectName: projectById.get(iss.projectId)?.name || 'Deleted Project',
+      commentCount: db.comments.filter((c) => c.issueId === iss.id).length,
+    })),
+    reports: db.reports.map((rep) => ({
+      ...rep,
+      projectName: projectById.get(rep.projectId)?.name || 'Deleted Project',
+    })),
+    activityLogs: db.activityLogs.map((act) => ({
+      ...act,
+      actorName: userById.get(act.ownerId)?.name || 'System',
+      actorEmail: userById.get(act.ownerId)?.email || '',
+      projectName: act.projectId ? projectById.get(act.projectId)?.name || '' : '',
+    })),
+    rolePermissions: db.rolePermissions || defaultRolePermissions(),
+    systemSettings: db.systemSettings || defaultSystemSettings(),
+  });
+});
+
+app.post('/api/admin/users', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const { name, email, password, role } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanPassword = typeof password === 'string' ? password : '';
+  const validRole = ['Admin', 'BIM Coordinator', 'BIM Engineer'].includes(role) ? role : 'BIM Engineer';
+
+  if (cleanName.length < 2 || cleanName.length > 80) {
+    return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Please provide a valid email address.' });
+  }
+  if (cleanPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  }
+
+  const db = readDb();
+  if (db.users.find((u) => u.email.toLowerCase() === cleanEmail)) {
+    return res.status(400).json({ error: 'An account with this email already exists.' });
+  }
+
+  const newUser = {
+    id: `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    name: cleanName,
+    email: cleanEmail,
+    passwordHash: hashPassword(cleanPassword),
+    role: validRole,
+    status: 'Active' as const,
+    createdAt: new Date().toISOString(),
+  };
+
+  db.users.push(newUser);
+  logActivity(db, req.authUser!.userId, 'admin', `Admin created user ${newUser.email} (${newUser.role})`);
+  writeDb(db);
+  res.status(201).json({ user: safeUserResponse(newUser) });
+});
+
+app.put('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const target = db.users.find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+
+  const { role, status, name } = req.body || {};
+  const activeAdmins = db.users.filter((u) => u.role === 'Admin' && u.status !== 'Suspended');
+
+  if (target.role === 'Admin' && activeAdmins.length <= 1) {
+    if ((role && role !== 'Admin') || status === 'Suspended') {
+      return res.status(400).json({ error: 'Cannot demote or suspend the last remaining Administrator.' });
+    }
+  }
+
+  const changes: string[] = [];
+  if (typeof name === 'string' && name.trim().length >= 2) {
+    target.name = name.trim().slice(0, 80);
+    changes.push(`name="${target.name}"`);
+  }
+  if (['Admin', 'BIM Coordinator', 'BIM Engineer'].includes(role) && role !== target.role) {
+    changes.push(`role ${target.role} -> ${role}`);
+    target.role = role;
+  }
+  if (['Active', 'Suspended'].includes(status) && status !== (target.status || 'Active')) {
+    changes.push(`status -> ${status}`);
+    target.status = status;
+  }
+
+  if (changes.length > 0) {
+    logActivity(db, req.authUser!.userId, 'admin', `Updated user ${target.email}: ${changes.join(', ')}`);
+    writeDb(db);
+  }
+  res.json({ user: safeUserResponse(target) });
+});
+
+app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  if (req.params.id === req.authUser!.userId) {
+    return res.status(400).json({ error: 'Administrators cannot delete their own active account.' });
+  }
+  const target = db.users.find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+
+  if (target.role === 'Admin' && db.users.filter((u) => u.role === 'Admin').length <= 1) {
+    return res.status(400).json({ error: 'Cannot delete the last remaining Administrator.' });
+  }
+
+  // Safely clean up user's projects and stored IFC files
+  const ownedProjectIds = new Set(db.projects.filter((p) => p.ownerId === target.id).map((p) => p.id));
+  for (const m of db.modelVersions) {
+    if (m.ownerId === target.id || ownedProjectIds.has(m.projectId)) {
+      safeUnlinkUploadedFile(m.safePath);
+    }
+  }
+
+  db.users = db.users.filter((u) => u.id !== target.id);
+  db.projects = db.projects.filter((p) => p.ownerId !== target.id);
+  db.modelVersions = db.modelVersions.filter((m) => m.ownerId !== target.id && !ownedProjectIds.has(m.projectId));
+  db.processingJobs = db.processingJobs.filter((j) => j.ownerId !== target.id && !ownedProjectIds.has(j.projectId));
+  db.modelElements = db.modelElements.filter((e) => e.ownerId !== target.id && !ownedProjectIds.has(e.projectId));
+  db.clashRuns = db.clashRuns.filter((r) => r.ownerId !== target.id && !ownedProjectIds.has(r.projectId));
+  db.clashes = db.clashes.filter((c) => c.ownerId !== target.id && !ownedProjectIds.has(c.projectId));
+  db.issues = db.issues.filter((i) => i.ownerId !== target.id && !ownedProjectIds.has(i.projectId));
+  db.comments = db.comments.filter((c) => c.ownerId !== target.id && !ownedProjectIds.has(c.projectId));
+  db.reports = db.reports.filter((r) => r.ownerId !== target.id && !ownedProjectIds.has(r.projectId));
+
+  logActivity(db, req.authUser!.userId, 'admin', `Deleted user account ${target.email}`);
+  writeDb(db);
+  res.json({ success: true });
+});
+
+app.put('/api/admin/projects/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id);
+  if (!proj) return res.status(404).json({ error: 'Project not found.' });
+
+  const { status, name, buildingType } = req.body || {};
+  if (['Active', 'In Review', 'Completed', 'Archived'].includes(status)) {
+    proj.status = status;
+  }
+  if (typeof name === 'string' && name.trim().length >= 2) {
+    proj.name = name.trim().slice(0, 120);
+  }
+  if (typeof buildingType === 'string' && buildingType.trim()) {
+    proj.buildingType = buildingType.trim().slice(0, 60);
+  }
+  proj.updatedAt = new Date().toISOString();
+
+  logActivity(db, req.authUser!.userId, 'admin', `Admin updated project "${proj.name}" (${proj.status})`, proj.id);
+  writeDb(db);
+  res.json(proj);
+});
+
+app.delete('/api/admin/projects/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const proj = db.projects.find((p) => p.id === req.params.id);
+  if (!proj) return res.status(404).json({ error: 'Project not found.' });
+
+  const pid = proj.id;
+  for (const m of db.modelVersions.filter((mv) => mv.projectId === pid)) {
+    safeUnlinkUploadedFile(m.safePath);
+  }
+
+  db.projects = db.projects.filter((p) => p.id !== pid);
+  db.modelVersions = db.modelVersions.filter((m) => m.projectId !== pid);
+  db.processingJobs = db.processingJobs.filter((j) => j.projectId !== pid);
+  db.modelElements = db.modelElements.filter((e) => e.projectId !== pid);
+  db.clashRuns = db.clashRuns.filter((r) => r.projectId !== pid);
+  db.clashes = db.clashes.filter((c) => c.projectId !== pid);
+  db.issues = db.issues.filter((i) => i.projectId !== pid);
+  db.comments = db.comments.filter((c) => c.projectId !== pid);
+  db.reports = db.reports.filter((r) => r.projectId !== pid);
+
+  logActivity(db, req.authUser!.userId, 'admin', `Admin deleted project "${proj.name}"`);
+  writeDb(db);
+  res.json({ success: true });
+});
+
+app.delete('/api/admin/models/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const model = db.modelVersions.find((m) => m.id === req.params.id);
+  if (!model) return res.status(404).json({ error: 'IFC model not found.' });
+
+  safeUnlinkUploadedFile(model.safePath);
+  db.modelVersions = db.modelVersions.filter((m) => m.id !== model.id);
+  db.modelElements = db.modelElements.filter((e) => e.modelId !== model.id);
+  db.clashRuns = db.clashRuns.filter((r) => r.modelId !== model.id);
+  db.clashes = db.clashes.filter((c) => c.modelId !== model.id);
+  db.processingJobs = db.processingJobs.filter((j) => j.modelId !== model.id);
+
+  logActivity(db, req.authUser!.userId, 'admin', `Admin removed IFC model "${model.filename}"`, model.projectId);
+  writeDb(db);
+  res.json({ success: true });
+});
+
+app.put('/api/admin/clashes/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const clash = db.clashes.find((c) => c.id === req.params.id);
+  if (!clash) return res.status(404).json({ error: 'Clash not found.' });
+
+  const { status, severity } = req.body || {};
+  if (['Open', 'In Progress', 'Resolved', 'Ignored'].includes(status)) clash.status = status;
+  if (['Critical', 'High', 'Medium', 'Low'].includes(severity)) clash.severity = severity;
+
+  logActivity(db, req.authUser!.userId, 'admin', `Admin updated clash ${clash.id} (${clash.severity} / ${clash.status})`, clash.projectId);
+  writeDb(db);
+  res.json(clash);
+});
+
+app.put('/api/admin/issues/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const iss = db.issues.find((i) => i.id === req.params.id);
+  if (!iss) return res.status(404).json({ error: 'Issue not found.' });
+
+  const { status, priority, assignee } = req.body || {};
+  const now = new Date().toISOString();
+  const changes: string[] = [];
+
+  if (['Open', 'In Progress', 'Resolved'].includes(status) && status !== iss.status) {
+    changes.push(`Status -> ${status}`);
+    iss.status = status;
+  }
+  if (['Critical', 'High', 'Medium', 'Low'].includes(priority) && priority !== iss.priority) {
+    changes.push(`Priority -> ${priority}`);
+    iss.priority = priority;
+  }
+  if (typeof assignee === 'string' && assignee.trim() && assignee.trim() !== iss.assignee) {
+    changes.push(`Assignee -> ${assignee.trim().slice(0, 80)}`);
+    iss.assignee = assignee.trim().slice(0, 80);
+  }
+  iss.updatedAt = now;
+  if (changes.length > 0) {
+    iss.history.push({ action: `Admin: ${changes.join('; ')}`, by: req.authUser!.name, timestamp: now });
+    logActivity(db, req.authUser!.userId, 'admin', `Admin updated issue ${iss.id}: ${changes.join(', ')}`, iss.projectId);
+  }
+  writeDb(db);
+  res.json(iss);
+});
+
+app.put('/api/admin/permissions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const incoming = req.body?.rolePermissions;
+  if (!incoming || typeof incoming !== 'object') {
+    return res.status(400).json({ error: 'Invalid rolePermissions payload.' });
+  }
+  const db = readDb();
+  const allowedRoles = ['Admin', 'BIM Coordinator', 'BIM Engineer'];
+  const allowedKeys = [
+    'admin.dashboard',
+    'users.manage',
+    'projects.view_all',
+    'projects.manage_own',
+    'models.upload',
+    'clashes.detect',
+    'issues.manage',
+    'reports.export',
+    'settings.manage',
+  ];
+
+  const nextPerms: Record<string, Record<string, boolean>> = { ...defaultRolePermissions() };
+  for (const r of allowedRoles) {
+    nextPerms[r] = { ...(db.rolePermissions?.[r] || nextPerms[r]) };
+    if (incoming[r] && typeof incoming[r] === 'object') {
+      for (const k of allowedKeys) {
+        if (typeof incoming[r][k] === 'boolean') {
+          nextPerms[r][k] = incoming[r][k];
+        }
+      }
+    }
+  }
+  // Enforce Admin always retains core admin capabilities
+  nextPerms['Admin']['admin.dashboard'] = true;
+  nextPerms['Admin']['users.manage'] = true;
+  nextPerms['Admin']['settings.manage'] = true;
+
+  db.rolePermissions = nextPerms;
+  logActivity(db, req.authUser!.userId, 'admin', 'Updated role & permission matrix');
+  writeDb(db);
+  res.json({ rolePermissions: db.rolePermissions });
+});
+
+app.put('/api/admin/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const { defaultToleranceMm, maxUploadSizeMb, allowSelfRegistration, maintenanceBanner, logRetentionLimit } = req.body || {};
+  const db = readDb();
+  const current = db.systemSettings || defaultSystemSettings();
+
+  if (typeof defaultToleranceMm === 'number' && Number.isFinite(defaultToleranceMm)) {
+    current.defaultToleranceMm = Math.min(Math.max(Math.round(defaultToleranceMm), 0), 500);
+  }
+  if (typeof maxUploadSizeMb === 'number' && Number.isFinite(maxUploadSizeMb)) {
+    current.maxUploadSizeMb = Math.min(Math.max(Math.round(maxUploadSizeMb), 5), 250);
+  }
+  if (typeof allowSelfRegistration === 'boolean') {
+    current.allowSelfRegistration = allowSelfRegistration;
+  }
+  if (typeof maintenanceBanner === 'string') {
+    current.maintenanceBanner = maintenanceBanner.trim().slice(0, 240);
+  }
+  if (typeof logRetentionLimit === 'number' && Number.isFinite(logRetentionLimit)) {
+    current.logRetentionLimit = Math.min(Math.max(Math.round(logRetentionLimit), 50), 1000);
+  }
+
+  db.systemSettings = current;
+  logActivity(db, req.authUser!.userId, 'admin', 'Updated platform system settings');
+  writeDb(db);
+  res.json({ systemSettings: db.systemSettings });
 });
 
 // Vite middleware for development / static serving in production

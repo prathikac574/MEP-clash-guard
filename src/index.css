@@ -400,3 +400,50 @@ body {
 .animate-fade-in {
   animation: fadeIn 0.25s ease-out forwards;
 }
+
+/* Brand Display Wordmark (inspired by thick bubbly rounded lettering) */
+.font-brand-logo {
+  font-family: 'Bagel Fat One', 'Inter Tight', sans-serif;
+  font-weight: 400;
+}
+
+/* Workspace Glassmorphism Surfaces */
+.glass-surface {
+  background: rgba(255, 255, 255, 0.64);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    0 10px 32px rgba(10, 10, 12, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+.glass-subcard {
+  background: rgba(255, 255, 255, 0.48);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.6);
+}
+
+.glass-dark {
+  background: rgba(8, 8, 10, 0.88);
+  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.glass-input {
+  background: rgba(255, 255, 255, 0.56);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(13, 12, 11, 0.12);
+}
+
+.glass-input:focus {
+  background: rgba(255, 255, 255, 0.82);
+  border-color: rgba(10, 9, 8, 0.55);
+}
+

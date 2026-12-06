@@ -363,17 +363,17 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
 
   if (!activeModel || elements.length === 0) {
     return (
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-12 text-center space-y-4">
-        <div className="w-16 h-16 bg-blue-50 text-[#3978F6] rounded-2xl mx-auto flex items-center justify-center">
+      <div className="glass-surface rounded-2xl p-12 text-center space-y-4">
+        <div className="w-16 h-16 bg-[#0a0908]/10 text-[#0a0908] rounded-2xl mx-auto flex items-center justify-center border border-black/10">
           <Box className="w-8 h-8" />
         </div>
-        <h3 className="text-lg font-bold text-[#101827]">No IFC Model Loaded in Viewer</h3>
-        <p className="text-xs text-slate-500 max-w-md mx-auto">
+        <h3 className="text-lg font-bold text-[#0a0908]">No IFC Model Loaded in Viewer</h3>
+        <p className="text-xs text-[#0d0c0b]/60 max-w-md mx-auto">
           Upload a valid .ifc or .ifczip BIM model in this project, or load the sample IFC model from the Upload page to inspect 3D geometry and run clash detection.
         </p>
         <button
           onClick={onGoToUpload}
-          className="px-6 py-2.5 bg-[#3978F6] hover:bg-blue-600 text-white rounded-xl text-xs font-semibold transition shadow-md"
+          className="px-6 py-2.5 bg-[#0a0908]/90 hover:bg-black text-white rounded-full text-xs font-semibold transition shadow-md cursor-pointer"
         >
           Go to IFC Model Upload
         </button>
@@ -384,18 +384,18 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
   return (
     <div className="flex-1 flex flex-col gap-4 animate-fade-in">
       {/* Model Provenance & Geometry Notice */}
-      <div className="bg-white px-5 py-3 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+      <div className="glass-surface px-5 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 text-xs">
-          <span className="font-bold text-[#101827]">{activeModel.filename}</span>
-          <span className="px-2 py-0.5 bg-blue-50 text-[#3978F6] font-semibold rounded-md">
+          <span className="font-bold text-[#0a0908]">{activeModel.filename}</span>
+          <span className="px-2.5 py-0.5 bg-[#0a0908]/10 text-[#0a0908] font-semibold rounded-full border border-black/10">
             {activeModel.schema}
           </span>
           {activeModel.isSample && (
-            <span className="px-2.5 py-0.5 bg-amber-100 text-amber-800 font-bold rounded-md">
+            <span className="px-2.5 py-0.5 bg-amber-100/80 text-amber-900 font-bold rounded-full border border-amber-300/60">
               Sample Demo Data
             </span>
           )}
-          <span className="text-slate-500">
+          <span className="text-[#0d0c0b]/60">
             {usesMeshBuffers ? 'Extracted IFC Mesh Geometry' : 'Bounding-Box Prototype Geometry'} • {geometricElements.length} Geometric Elements
           </span>
         </div>
@@ -404,14 +404,14 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
           {highlightedClash && (
             <button
               onClick={onClearClashHighlight}
-              className="px-3 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-semibold hover:bg-rose-100 transition"
+              className="px-3 py-1.5 bg-rose-50/80 backdrop-blur-md text-rose-700 border border-rose-200 rounded-full text-xs font-semibold hover:bg-rose-100 transition cursor-pointer"
             >
               Clear Clash Focus ({highlightedClash.id})
             </button>
           )}
           <button
             onClick={onRunClashDetection}
-            className="px-4 py-2 bg-[#3978F6] hover:bg-blue-600 text-white rounded-xl text-xs font-semibold transition shadow-sm flex items-center gap-1.5"
+            className="px-4 py-2 bg-[#0a0908]/90 hover:bg-black text-white rounded-full text-xs font-semibold transition shadow-sm flex items-center gap-1.5 cursor-pointer"
           >
             <ShieldAlert className="w-3.5 h-3.5" /> Run Clash Detection
           </button>
@@ -419,19 +419,19 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
       </div>
 
       {/* Category & Storey Controls + Camera Toolbar */}
-      <div className="bg-white px-5 py-3 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-4">
+      <div className="glass-surface px-5 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-2.5">
-          <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mr-1">Disciplines:</span>
+          <span className="text-[11px] font-bold text-[#0d0c0b]/45 uppercase tracking-wider mr-1">Disciplines:</span>
           {(['Mechanical', 'Electrical', 'Plumbing', 'Structural', 'Unclassified'] as const).map((cat) => (
             <label
               key={cat}
-              className="flex items-center gap-1.5 text-xs font-semibold cursor-pointer bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-200"
+              className="glass-subcard flex items-center gap-1.5 text-xs font-semibold cursor-pointer px-2.5 py-1.5 rounded-xl"
             >
               <input
                 type="checkbox"
                 checked={visibleCategories[cat]}
                 onChange={(e) => setVisibleCategories({ ...visibleCategories, [cat]: e.target.checked })}
-                className="rounded text-[#3978F6]"
+                className="rounded accent-[#0a0908]"
               />
               <span
                 className="w-2.5 h-2.5 rounded-full inline-block"
@@ -443,11 +443,11 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
 
           {storeys.length > 0 && (
             <div className="flex items-center gap-2 ml-2">
-              <Layers className="w-3.5 h-3.5 text-slate-400" />
+              <Layers className="w-3.5 h-3.5 text-[#0d0c0b]/50" />
               <select
                 value={selectedStorey}
                 onChange={(e) => setSelectedStorey(e.target.value)}
-                className="bg-slate-50 text-xs rounded-lg px-2.5 py-1.5 border border-slate-200 font-semibold outline-none"
+                className="glass-input text-xs rounded-xl px-2.5 py-1.5 font-semibold outline-none"
               >
                 <option value="All">All Storeys ({storeys.length})</option>
                 {storeys.map((s) => (
@@ -463,21 +463,21 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
         <div className="flex items-center gap-1.5">
           <button
             onClick={() => handleZoom(0.75)}
-            className="p-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-slate-700 transition"
+            className="glass-subcard p-2 hover:bg-white/80 rounded-xl text-[#0a0908] transition cursor-pointer"
             title="Zoom In"
           >
             <ZoomIn className="w-4 h-4" />
           </button>
           <button
             onClick={() => handleZoom(1.3)}
-            className="p-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-slate-700 transition"
+            className="glass-subcard p-2 hover:bg-white/80 rounded-xl text-[#0a0908] transition cursor-pointer"
             title="Zoom Out"
           >
             <ZoomOut className="w-4 h-4" />
           </button>
           <button
             onClick={() => fitToBounds(defaultBoundsRef.current.center, defaultBoundsRef.current.size)}
-            className="p-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-slate-700 transition flex items-center gap-1 text-xs font-semibold px-2.5"
+            className="glass-subcard p-2 hover:bg-white/80 rounded-xl text-[#0a0908] transition flex items-center gap-1 text-xs font-semibold px-2.5 cursor-pointer"
             title="Fit Model to Screen"
           >
             <Maximize2 className="w-3.5 h-3.5" /> Fit
@@ -488,7 +488,7 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
               onClearClashHighlight();
               fitToBounds(defaultBoundsRef.current.center, defaultBoundsRef.current.size);
             }}
-            className="p-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-slate-700 transition flex items-center gap-1 text-xs font-semibold px-2.5"
+            className="glass-subcard p-2 hover:bg-white/80 rounded-xl text-[#0a0908] transition flex items-center gap-1 text-xs font-semibold px-2.5 cursor-pointer"
             title="Reset Camera"
           >
             <RotateCcw className="w-3.5 h-3.5" /> Reset
@@ -500,20 +500,20 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
       <div className="flex-1 flex flex-col lg:flex-row gap-4 min-h-[520px]">
         <div
           ref={mountRef}
-          className="flex-1 bg-[#101827] rounded-2xl border border-slate-800 relative overflow-hidden shadow-inner min-h-[420px]"
+          className="flex-1 bg-[#09090b] rounded-2xl border border-white/15 relative overflow-hidden shadow-2xl min-h-[420px]"
         />
 
-        <div className="w-full lg:w-80 bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between shrink-0">
+        <div className="w-full lg:w-80 glass-surface rounded-2xl p-5 flex flex-col justify-between shrink-0">
           <div className="space-y-4 overflow-y-auto max-h-[460px]">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-sm text-[#101827] flex items-center gap-2">
-                <Info className="w-4 h-4 text-[#3978F6]" /> Element Inspector
+            <div className="flex items-center justify-between border-b border-black/10 pb-3">
+              <h4 className="font-bold text-sm text-[#0a0908] flex items-center gap-2">
+                <Info className="w-4 h-4 text-[#0a0908]" /> Element Inspector
               </h4>
-              <span className="text-[10px] text-slate-400">Click 3D element</span>
+              <span className="text-[10px] text-[#0d0c0b]/45">Click 3D element</span>
             </div>
 
             {highlightedClash && (
-              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-1 text-xs">
+              <div className="p-3 bg-rose-50/85 backdrop-blur-md border border-rose-200 rounded-xl space-y-1 text-xs">
                 <div className="flex items-center gap-1.5 font-bold text-rose-700">
                   <AlertTriangle className="w-3.5 h-3.5" /> Highlighted Clash: {highlightedClash.id}
                 </div>
@@ -528,32 +528,32 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
 
             {selectedElement ? (
               <div className="space-y-2.5 text-xs">
-                <div className="p-3 bg-slate-50 rounded-xl">
-                  <span className="text-slate-400 block text-[10px]">GlobalId</span>
-                  <p className="font-mono font-semibold text-[#101827] mt-0.5 break-all">{selectedElement.globalId}</p>
+                <div className="p-3 glass-subcard rounded-xl">
+                  <span className="text-[#0d0c0b]/50 block text-[10px]">GlobalId</span>
+                  <p className="font-mono font-semibold text-[#0a0908] mt-0.5 break-all">{selectedElement.globalId}</p>
                 </div>
-                <div className="p-3 bg-slate-50 rounded-xl">
-                  <span className="text-slate-400 block text-[10px]">Element Name</span>
-                  <p className="font-semibold text-[#101827] mt-0.5">{selectedElement.name}</p>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="p-3 bg-slate-50 rounded-xl">
-                    <span className="text-slate-400 block text-[10px]">IFC Entity Type</span>
-                    <p className="font-semibold text-[#101827] mt-0.5 break-all">{selectedElement.entityType}</p>
-                  </div>
-                  <div className="p-3 bg-slate-50 rounded-xl">
-                    <span className="text-slate-400 block text-[10px]">MEP Category</span>
-                    <p className="font-semibold text-[#3978F6] mt-0.5">{selectedElement.category}</p>
-                  </div>
+                <div className="p-3 glass-subcard rounded-xl">
+                  <span className="text-[#0d0c0b]/50 block text-[10px]">Element Name</span>
+                  <p className="font-semibold text-[#0a0908] mt-0.5">{selectedElement.name}</p>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  <div className="p-3 bg-slate-50 rounded-xl">
-                    <span className="text-slate-400 block text-[10px]">Storey</span>
-                    <p className="font-semibold text-[#101827] mt-0.5">{selectedElement.storey}</p>
+                  <div className="p-3 glass-subcard rounded-xl">
+                    <span className="text-[#0d0c0b]/50 block text-[10px]">IFC Entity Type</span>
+                    <p className="font-semibold text-[#0a0908] mt-0.5 break-all">{selectedElement.entityType}</p>
                   </div>
-                  <div className="p-3 bg-slate-50 rounded-xl">
-                    <span className="text-slate-400 block text-[10px]">Dimensions (m)</span>
-                    <p className="font-semibold text-[#101827] mt-0.5">
+                  <div className="p-3 glass-subcard rounded-xl">
+                    <span className="text-[#0d0c0b]/50 block text-[10px]">MEP Category</span>
+                    <p className="font-semibold text-[#0a0908] mt-0.5">{selectedElement.category}</p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-3 glass-subcard rounded-xl">
+                    <span className="text-[#0d0c0b]/50 block text-[10px]">Storey</span>
+                    <p className="font-semibold text-[#0a0908] mt-0.5">{selectedElement.storey}</p>
+                  </div>
+                  <div className="p-3 glass-subcard rounded-xl">
+                    <span className="text-[#0d0c0b]/50 block text-[10px]">Dimensions (m)</span>
+                    <p className="font-semibold text-[#0a0908] mt-0.5">
                       {selectedElement.dimensions
                         ? `${selectedElement.dimensions.width} × ${selectedElement.dimensions.height} × ${selectedElement.dimensions.depth}`
                         : 'N/A'}
@@ -562,23 +562,23 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
                 </div>
 
                 {Object.keys(selectedElement.properties || {}).length > 0 && (
-                  <div className="p-3 bg-slate-50 rounded-xl space-y-1">
-                    <span className="text-slate-400 block text-[10px] mb-1">IFC Properties</span>
+                  <div className="p-3 glass-subcard rounded-xl space-y-1">
+                    <span className="text-[#0d0c0b]/50 block text-[10px] mb-1">IFC Properties</span>
                     {Object.entries(selectedElement.properties)
                       .slice(0, 8)
                       .map(([k, v]) => (
                         <div key={k} className="flex justify-between text-[11px] gap-2">
-                          <span className="text-slate-500 truncate">{k}</span>
-                          <span className="font-medium text-[#101827] truncate">{String(v)}</span>
+                          <span className="text-[#0d0c0b]/55 truncate">{k}</span>
+                          <span className="font-medium text-[#0a0908] truncate">{String(v)}</span>
                         </div>
                       ))}
                   </div>
                 )}
               </div>
             ) : (
-              <div className="text-center py-8 text-xs text-slate-400 space-y-2">
+              <div className="text-center py-8 text-xs text-[#0d0c0b]/50 space-y-2">
                 <p>Click any 3D MEP or structural element in the viewport to inspect its IFC GlobalId, category, storey, dimensions, and properties.</p>
-                <p className="text-[11px] text-slate-400 pt-2">
+                <p className="text-[11px] text-[#0d0c0b]/40 pt-2">
                   Controls: Left-drag Orbit • Right-drag Pan • Scroll Zoom
                 </p>
               </div>
@@ -587,7 +587,7 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
 
           <button
             onClick={onViewClashes}
-            className="mt-4 w-full py-2.5 bg-[#101827] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold transition"
+            className="mt-4 w-full py-2.5 bg-[#0a0908]/90 hover:bg-black text-white rounded-full text-xs font-semibold transition cursor-pointer"
           >
             View Clash Results
           </button>
