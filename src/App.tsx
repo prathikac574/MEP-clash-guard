@@ -908,27 +908,27 @@ export default function App() {
         currentView !== 'forgot' && (
           <div className="flex flex-1 min-h-screen">
             {/* Sidebar */}
-            <aside className="w-64 bg-[#101827] text-slate-300 hidden md:flex flex-col border-r border-slate-800 shrink-0">
+            <aside className="w-64 bg-[#2B1911] text-[#DFCFC4] hidden md:flex flex-col border-r border-[#472B1E] shrink-0">
               <div
-                className="p-6 flex items-center gap-3 border-b border-slate-800 cursor-pointer"
+                className="p-6 flex items-center gap-3 border-b border-[#472B1E] cursor-pointer"
                 onClick={() => setCurrentView('dashboard')}
               >
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#3978F6] to-[#20C8E8] flex items-center justify-center">
-                  <Box className="w-5 h-5 text-white" />
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#7B482D] to-[#54301D] border border-[#965C3D]/40 flex items-center justify-center shadow-md">
+                  <Box className="w-5 h-5 text-[#FFF9F5]" />
                 </div>
                 <div>
-                  <h1 className="font-bold text-white text-base">MEP ClashGuard</h1>
-                  <span className="text-[10px] text-[#20C8E8] font-semibold uppercase tracking-wider">
+                  <h1 className="font-bold text-[#FFF9F5] text-base">MEP ClashGuard</h1>
+                  <span className="text-[10px] text-[#D8B498] font-semibold uppercase tracking-wider">
                     BIM Coordination
                   </span>
                 </div>
               </div>
 
-              <div className="p-4 border-b border-slate-800/80 bg-slate-900/40">
-                <span className="text-xs text-slate-400 block mb-1">Active Project</span>
+              <div className="p-4 border-b border-[#472B1E] bg-[#22130C]/70">
+                <span className="text-xs text-[#BDA89A] block mb-1">Active Project</span>
                 {projects.length > 0 ? (
                   <select
-                    className="w-full bg-[#172337] text-white text-xs rounded-lg p-2 border border-slate-700 outline-none"
+                    className="w-full bg-[#3A2217] text-[#FFF9F5] text-xs rounded-lg p-2 border border-[#593524] outline-none"
                     value={activeProject?.id || ''}
                     onChange={(e) => {
                       const proj = projects.find((p) => p.id === e.target.value);
@@ -947,7 +947,7 @@ export default function App() {
                 ) : (
                   <button
                     onClick={openCreateProjectModal}
-                    className="w-full py-2 px-3 bg-[#3978F6]/20 text-[#20C8E8] rounded-lg text-xs font-semibold border border-[#3978F6]/30 hover:bg-[#3978F6]/30 transition"
+                    className="w-full py-2 px-3 bg-[#5A3421]/60 text-[#F3D8C3] rounded-lg text-xs font-semibold border border-[#8C5638]/50 hover:bg-[#6B3E26] transition"
                   >
                     + Create First Project
                   </button>
@@ -973,8 +973,8 @@ export default function App() {
                       onClick={() => setCurrentView(item.id as AppView)}
                       className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition ${
                         active
-                          ? 'bg-[#3978F6] text-white font-semibold shadow-lg shadow-blue-500/20'
-                          : 'hover:bg-slate-800 text-slate-300'
+                          ? 'bg-[#6B3E26] text-[#FFF9F5] font-semibold shadow-lg shadow-[#1A0D07]/40'
+                          : 'hover:bg-[#3B2318] text-[#DFCFC4]'
                       }`}
                     >
                       <Icon className="w-5 h-5" />
@@ -984,19 +984,19 @@ export default function App() {
                 })}
               </nav>
 
-              <div className="p-4 border-t border-slate-800 flex items-center justify-between">
+              <div className="p-4 border-t border-[#472B1E] flex items-center justify-between">
                 <div className="flex items-center gap-3 overflow-hidden">
-                  <div className="w-9 h-9 rounded-full bg-[#3978F6]/20 text-[#3978F6] flex items-center justify-center font-bold shrink-0">
+                  <div className="w-9 h-9 rounded-full bg-[#5A3421] text-[#F3D8C3] flex items-center justify-center font-bold shrink-0">
                     {user?.name?.[0]?.toUpperCase() || 'U'}
                   </div>
                   <div className="overflow-hidden">
-                    <p className="text-xs font-semibold text-white truncate">{user?.name}</p>
-                    <p className="text-[10px] text-slate-400 truncate">{user?.role}</p>
+                    <p className="text-xs font-semibold text-[#FFF9F5] truncate">{user?.name}</p>
+                    <p className="text-[10px] text-[#BDA89A] truncate">{user?.role}</p>
                   </div>
                 </div>
                 <button
                   onClick={handleLogout}
-                  className="text-slate-400 hover:text-rose-400 p-2 transition"
+                  className="text-[#BDA89A] hover:text-rose-400 p-2 transition"
                   title="Logout"
                 >
                   <LogOut className="w-4 h-4" />
