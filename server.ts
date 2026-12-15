@@ -380,7 +380,20 @@ readDb();
 
 function normalizeEnvVal(val?: string): string {
   const trimmed = (val || '').trim().replace(/^["'](.*)["']$/, '$1').trim();
-  if (!trimmed || trimmed.startsWith('MY_') || trimmed.startsWith('#') || trimmed === 'undefined' || trimmed === 'null') {
+  const upper = trimmed.toUpperCase();
+  if (
+    !trimmed ||
+    upper.startsWith('MY_') ||
+    upper.startsWith('YOUR_') ||
+    upper.startsWith('REPLACE_') ||
+    upper.startsWith('CHANGE_') ||
+    upper === 'ADMIN_EMAIL' ||
+    upper === 'ADMIN_PASSWORD' ||
+    upper === 'ADMIN_BOOTSTRAP_PASSCODE' ||
+    trimmed.startsWith('#') ||
+    trimmed === 'undefined' ||
+    trimmed === 'null'
+  ) {
     return '';
   }
   return trimmed;
@@ -404,7 +417,7 @@ function ensureEnvAdminProvisioned(): void {
       existing.status = 'Active';
       changed = true;
     }
-    if (!verifyPassword(envPassword, existing.passwordHash)) {
+    if (!existing.passwordHash || !existing.passwordHash.includes(':')) {
       existing.passwordHash = hashPassword(envPassword);
       changed = true;
     }

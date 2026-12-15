@@ -13,7 +13,7 @@
       "id": "usr_adm_1796547417708_5ae0ad",
       "name": "System Administrator",
       "email": "admin1415@gmail.com",
-      "passwordHash": "21b937acebd04512daccccd25bc91bde:d26d55973f6890c60007ac8189c972beb81a52c5b6d241e7ffbcc9a9139f4e70ec3bc0e928a70c2df6cf64f3bb8c2d454e00982ecce8d82ec606e1f6e04693dc",
+      "passwordHash": "f387abfba32ee61a6f8b79c3bb657b3b:4c72b05d68fdd1a67f38926ffc07542f767d4c864f68d699753fcf46b3674d63cd1b66225a4675a58859d71d812522a8eef5dbac544b3b8906ce659d6f824a51",
       "role": "Admin",
       "status": "Active",
       "createdAt": "2026-12-06T08:56:57.709Z"
@@ -29,6 +29,20 @@
   "comments": [],
   "reports": [],
   "activityLogs": [
+    {
+      "id": "act_1797340558000_c793",
+      "ownerId": "usr_adm_1796547417708_5ae0ad",
+      "type": "admin",
+      "message": "Synchronized server-configured Admin account (admin1415@gmail.com)",
+      "timestamp": "2026-12-15T13:15:58.000Z"
+    },
+    {
+      "id": "act_1797340386595_b13e",
+      "ownerId": "usr_adm_1796547417708_5ae0ad",
+      "type": "admin",
+      "message": "Synchronized server-configured Admin account (admin1415@gmail.com)",
+      "timestamp": "2026-12-15T13:13:06.595Z"
+    },
     {
       "id": "act_1796547417711_init",
       "ownerId": "usr_adm_1796547417708_5ae0ad",
