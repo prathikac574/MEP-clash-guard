@@ -7,7 +7,9 @@
       "passwordHash": "64e74de87431f20bf8943ee0c7449dd1:c120877f1e7e202205b8f6ca4d774da1991f244e5f36e7011b2e794e3a3723769716b7f5292c10b97da34d8cb5c6411d0841469df4f1bed81d6e7f4abe71b1de",
       "role": "BIM Coordinator",
       "createdAt": "2026-12-06T06:13:15.033Z",
-      "status": "Active"
+      "status": "Active",
+      "tenantId": "ten_default",
+      "mfaEnabled": false
     },
     {
       "id": "usr_adm_1796547417708_5ae0ad",
@@ -16,7 +18,9 @@
       "passwordHash": "f387abfba32ee61a6f8b79c3bb657b3b:4c72b05d68fdd1a67f38926ffc07542f767d4c864f68d699753fcf46b3674d63cd1b66225a4675a58859d71d812522a8eef5dbac544b3b8906ce659d6f824a51",
       "role": "Admin",
       "status": "Active",
-      "createdAt": "2026-12-06T08:56:57.709Z"
+      "createdAt": "2026-12-06T08:56:57.709Z",
+      "tenantId": "ten_default",
+      "mfaEnabled": true
     }
   ],
   "projects": [],
@@ -123,6 +127,64 @@
     "maxUploadSizeMb": 50,
     "allowSelfRegistration": true,
     "maintenanceBanner": "",
-    "logRetentionLimit": 300
-  }
+    "logRetentionLimit": 300,
+    "requireAdminMfa": true,
+    "sourceIfcRetentionDays": 365,
+    "derivedGeometryRetentionDays": 180,
+    "reportsRetentionDays": 365,
+    "auditLogsRetentionDays": 1095
+  },
+  "plans": [
+    {
+      "id": "plan_starter",
+      "name": "Starter Trial",
+      "maxMembers": 5,
+      "maxProjects": 10,
+      "maxFileSizeMb": 25,
+      "maxStorageMb": 500,
+      "maxConcurrentJobs": 2,
+      "monthlyProcessingLimit": 50,
+      "retentionDays": 90,
+      "createdAt": "2026-12-15T14:33:11.930Z"
+    },
+    {
+      "id": "plan_pro",
+      "name": "Professional Coordination",
+      "maxMembers": 25,
+      "maxProjects": 50,
+      "maxFileSizeMb": 100,
+      "maxStorageMb": 5120,
+      "maxConcurrentJobs": 5,
+      "monthlyProcessingLimit": 500,
+      "retentionDays": 365,
+      "isDefault": true,
+      "createdAt": "2026-12-15T14:33:11.930Z"
+    },
+    {
+      "id": "plan_enterprise",
+      "name": "Enterprise MEP",
+      "maxMembers": 250,
+      "maxProjects": 500,
+      "maxFileSizeMb": 250,
+      "maxStorageMb": 51200,
+      "maxConcurrentJobs": 20,
+      "monthlyProcessingLimit": 5000,
+      "retentionDays": 1095,
+      "createdAt": "2026-12-15T14:33:11.930Z"
+    }
+  ],
+  "tenants": [
+    {
+      "id": "ten_default",
+      "name": "Default Coordination Org",
+      "slug": "default-coordination-org",
+      "status": "Active",
+      "planId": "plan_pro",
+      "legalHold": false,
+      "billingContactEmail": "billing@mepclashguard.com",
+      "createdAt": "2026-12-15T14:33:11.930Z",
+      "updatedAt": "2026-12-15T14:33:11.930Z"
+    }
+  ],
+  "auditEvents": []
 }

@@ -45,16 +45,20 @@ function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 function signToken(payload: { userId: string; email: string; name: string; role: string }): string {
+  const now = Date.now();
   const data = {
     ...payload,
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 7, // 7 days
+    iat: now,
+    exp: now + 1000 * 60 * 60 * 24 * 7, // 7 days
   };
   const b64 = Buffer.from(JSON.stringify(data)).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
   return `${b64}.${sig}`;
 }
 
-function verifyToken(token: string): { userId: string; email: string; name: string; role: string } | null {
+function verifyToken(
+  token: string
+): { userId: string; email: string; name: string; role: string; iat?: number } | null {
   if (!token || !token.includes('.')) return null;
   const [b64, sig] = token.split('.');
   const expected = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
@@ -71,13 +75,61 @@ function verifyToken(token: string): { userId: string; email: string; name: stri
       email: parsed.email,
       name: parsed.name,
       role: parsed.role,
+      iat: typeof parsed.iat === 'number' ? parsed.iat : undefined,
     };
   } catch {
     return null;
   }
 }
 
+interface TenantRecord {
+  id: string;
+  name: string;
+  slug: string;
+  status: 'Active' | 'Trial' | 'Suspended' | 'Closed';
+  planId: string;
+  legalHold: boolean;
+  billingContactEmail: string;
+  suspendedReason?: string;
+  closedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface PlanRecord {
+  id: string;
+  name: string;
+  maxMembers: number;
+  maxProjects: number;
+  maxFileSizeMb: number;
+  maxStorageMb: number;
+  maxConcurrentJobs: number;
+  monthlyProcessingLimit: number;
+  retentionDays: number;
+  isDefault?: boolean;
+  createdAt: string;
+}
+
+interface AuditEventRecord {
+  id: string;
+  correlationId: string;
+  actorId: string;
+  actorName: string;
+  actorEmail: string;
+  action: string;
+  targetType: 'tenant' | 'plan' | 'user' | 'project' | 'model' | 'job' | 'storage' | 'clash' | 'issue' | 'permissions' | 'settings' | 'audit';
+  targetId: string;
+  targetLabel: string;
+  tenantId?: string;
+  severity: 'info' | 'high';
+  reason: string;
+  timestamp: string;
+}
+
 interface DatabaseSchema {
+  tenants?: TenantRecord[];
+  plans?: PlanRecord[];
+  auditEvents?: AuditEventRecord[];
   users: Array<{
     id: string;
     name: string;
@@ -85,11 +137,16 @@ interface DatabaseSchema {
     passwordHash: string;
     role: string;
     status?: 'Active' | 'Suspended';
+    tenantId?: string;
+    sessionValidAfter?: number;
+    mfaEnabled?: boolean;
+    lastLoginAt?: string;
     createdAt: string;
   }>;
   projects: Array<{
     id: string;
     ownerId: string;
+    tenantId?: string;
     name: string;
     description: string;
     buildingType: string;
@@ -121,12 +178,17 @@ interface DatabaseSchema {
   }>;
   processingJobs: Array<{
     id: string;
+    correlationId?: string;
+    tenantId?: string;
     projectId: string;
     modelId: string;
     ownerId: string;
     filename: string;
+    jobType?: 'IFC_INGEST' | 'CLASH_RUN';
     stage: string;
-    status: 'Completed' | 'Failed';
+    status: 'Completed' | 'Failed' | 'Queued' | 'Processing' | 'Cancelled';
+    attempts?: number;
+    durationMs?: number;
     errorMessage?: string;
     createdAt: string;
     completedAt: string;
@@ -140,6 +202,7 @@ interface DatabaseSchema {
   >;
   clashRuns: Array<{
     id: string;
+    correlationId?: string;
     projectId: string;
     modelId: string;
     ownerId: string;
@@ -209,6 +272,11 @@ interface DatabaseSchema {
     allowSelfRegistration: boolean;
     maintenanceBanner: string;
     logRetentionLimit: number;
+    requireAdminMfa?: boolean;
+    sourceIfcRetentionDays?: number;
+    derivedGeometryRetentionDays?: number;
+    reportsRetentionDays?: number;
+    auditLogsRetentionDays?: number;
   };
 }
 
@@ -250,6 +318,66 @@ function defaultRolePermissions(): Record<string, Record<string, boolean>> {
   };
 }
 
+function defaultPlans(): PlanRecord[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: 'plan_starter',
+      name: 'Starter Trial',
+      maxMembers: 5,
+      maxProjects: 10,
+      maxFileSizeMb: 25,
+      maxStorageMb: 500,
+      maxConcurrentJobs: 2,
+      monthlyProcessingLimit: 50,
+      retentionDays: 90,
+      createdAt: now,
+    },
+    {
+      id: 'plan_pro',
+      name: 'Professional Coordination',
+      maxMembers: 25,
+      maxProjects: 50,
+      maxFileSizeMb: 100,
+      maxStorageMb: 5120,
+      maxConcurrentJobs: 5,
+      monthlyProcessingLimit: 500,
+      retentionDays: 365,
+      isDefault: true,
+      createdAt: now,
+    },
+    {
+      id: 'plan_enterprise',
+      name: 'Enterprise MEP',
+      maxMembers: 250,
+      maxProjects: 500,
+      maxFileSizeMb: 250,
+      maxStorageMb: 51200,
+      maxConcurrentJobs: 20,
+      monthlyProcessingLimit: 5000,
+      retentionDays: 1095,
+      createdAt: now,
+    },
+  ];
+}
+
+function defaultTenants(): TenantRecord[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: 'ten_default',
+      name: 'Default Coordination Org',
+      slug: 'default-coordination-org',
+      status: 'Active',
+      planId: 'plan_pro',
+      legalHold: false,
+      billingContactEmail: 'billing@mepclashguard.com',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+}
+
 function defaultSystemSettings() {
   return {
     defaultToleranceMm: 1,
@@ -257,12 +385,20 @@ function defaultSystemSettings() {
     allowSelfRegistration: true,
     maintenanceBanner: '',
     logRetentionLimit: 300,
+    requireAdminMfa: true,
+    sourceIfcRetentionDays: 365,
+    derivedGeometryRetentionDays: 180,
+    reportsRetentionDays: 365,
+    auditLogsRetentionDays: 1095,
   };
 }
 
 function buildInitialData(): DatabaseSchema {
   const now = new Date().toISOString();
   return {
+    tenants: defaultTenants(),
+    plans: defaultPlans(),
+    auditEvents: [],
     users: [
       {
         id: 'usr_demo_1',
@@ -271,6 +407,8 @@ function buildInitialData(): DatabaseSchema {
         passwordHash: hashPassword('password123'),
         role: 'BIM Coordinator',
         status: 'Active',
+        tenantId: 'ten_default',
+        mfaEnabled: false,
         createdAt: now,
       },
     ],
@@ -299,7 +437,7 @@ function readDb(): DatabaseSchema {
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     const parsed = JSON.parse(raw);
-    // Upgrade legacy database schema if missing new relational collections or hashed passwords
+    // Upgrade legacy database schema if missing core relational collections or hashed passwords
     if (!Array.isArray(parsed.modelVersions) || !Array.isArray(parsed.activityLogs) || (parsed.users?.[0] && !parsed.users[0].passwordHash)) {
       const fresh = buildInitialData();
       fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
@@ -307,9 +445,61 @@ function readDb(): DatabaseSchema {
     }
     const db = parsed as DatabaseSchema;
     let mutated = false;
+    if (!Array.isArray(db.plans) || db.plans.length === 0) {
+      db.plans = defaultPlans();
+      mutated = true;
+    }
+    if (!Array.isArray(db.tenants) || db.tenants.length === 0) {
+      db.tenants = defaultTenants();
+      mutated = true;
+    }
+    if (!Array.isArray(db.auditEvents)) {
+      db.auditEvents = [];
+      mutated = true;
+    }
+    const userTenantMap = new Map<string, string>();
     for (const u of db.users) {
       if (!u.status) {
         u.status = 'Active';
+        mutated = true;
+      }
+      if (!u.tenantId) {
+        u.tenantId = 'ten_default';
+        mutated = true;
+      }
+      if (typeof u.mfaEnabled !== 'boolean') {
+        u.mfaEnabled = u.role === 'Admin';
+        mutated = true;
+      }
+      userTenantMap.set(u.id, u.tenantId);
+    }
+    for (const p of db.projects) {
+      if (!p.tenantId) {
+        p.tenantId = userTenantMap.get(p.ownerId) || 'ten_default';
+        mutated = true;
+      }
+    }
+    for (const j of db.processingJobs) {
+      if (!j.correlationId) {
+        j.correlationId = `cor_legacy_${j.id}`;
+        mutated = true;
+      }
+      if (!j.jobType) {
+        j.jobType = 'IFC_INGEST';
+        mutated = true;
+      }
+      if (!j.tenantId) {
+        j.tenantId = userTenantMap.get(j.ownerId) || 'ten_default';
+        mutated = true;
+      }
+      if (typeof j.attempts !== 'number') {
+        j.attempts = 1;
+        mutated = true;
+      }
+      if (typeof j.durationMs !== 'number') {
+        const startMs = Date.parse(j.createdAt || '');
+        const endMs = Date.parse(j.completedAt || '');
+        j.durationMs = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
         mutated = true;
       }
     }
@@ -317,9 +507,31 @@ function readDb(): DatabaseSchema {
       db.rolePermissions = defaultRolePermissions();
       mutated = true;
     }
+    const baseSettings = defaultSystemSettings();
     if (!db.systemSettings) {
-      db.systemSettings = defaultSystemSettings();
+      db.systemSettings = baseSettings;
       mutated = true;
+    } else {
+      if (typeof db.systemSettings.requireAdminMfa !== 'boolean') {
+        db.systemSettings.requireAdminMfa = baseSettings.requireAdminMfa;
+        mutated = true;
+      }
+      if (typeof db.systemSettings.sourceIfcRetentionDays !== 'number') {
+        db.systemSettings.sourceIfcRetentionDays = baseSettings.sourceIfcRetentionDays;
+        mutated = true;
+      }
+      if (typeof db.systemSettings.derivedGeometryRetentionDays !== 'number') {
+        db.systemSettings.derivedGeometryRetentionDays = baseSettings.derivedGeometryRetentionDays;
+        mutated = true;
+      }
+      if (typeof db.systemSettings.reportsRetentionDays !== 'number') {
+        db.systemSettings.reportsRetentionDays = baseSettings.reportsRetentionDays;
+        mutated = true;
+      }
+      if (typeof db.systemSettings.auditLogsRetentionDays !== 'number') {
+        db.systemSettings.auditLogsRetentionDays = baseSettings.auditLogsRetentionDays;
+        mutated = true;
+      }
     }
     if (mutated) {
       fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
@@ -334,6 +546,56 @@ function readDb(): DatabaseSchema {
 
 function writeDb(data: DatabaseSchema): void {
   fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+}
+
+function createCorrelationId(): string {
+  return `cor_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function sanitizeErrorMessage(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw : (raw as any)?.message || 'Processing operation failed.';
+  return String(text)
+    .replace(/\/[a-zA-Z0-9_.\-/]+\.(ts|js|ifc|ifczip|json)/gi, '[redacted-path]')
+    .replace(/at\s+[^\n]+/g, '')
+    .trim()
+    .slice(0, 260) || 'Processing operation failed.';
+}
+
+function recordAuditEvent(
+  db: DatabaseSchema,
+  actor: { userId: string; name: string; email: string },
+  opts: {
+    action: string;
+    targetType: AuditEventRecord['targetType'];
+    targetId: string;
+    targetLabel: string;
+    tenantId?: string;
+    severity?: 'info' | 'high';
+    reason: string;
+    correlationId?: string;
+  }
+): AuditEventRecord {
+  if (!Array.isArray(db.auditEvents)) db.auditEvents = [];
+  const entry: AuditEventRecord = {
+    id: `aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    correlationId: opts.correlationId || createCorrelationId(),
+    actorId: actor.userId,
+    actorName: actor.name,
+    actorEmail: actor.email,
+    action: opts.action,
+    targetType: opts.targetType,
+    targetId: opts.targetId,
+    targetLabel: opts.targetLabel,
+    tenantId: opts.tenantId,
+    severity: opts.severity || 'info',
+    reason: opts.reason.trim().slice(0, 280),
+    timestamp: new Date().toISOString(),
+  };
+  db.auditEvents.unshift(entry);
+  if (db.auditEvents.length > 2000) {
+    db.auditEvents = db.auditEvents.slice(0, 2000);
+  }
+  return entry;
 }
 
 function logActivity(
@@ -435,6 +697,8 @@ function ensureEnvAdminProvisioned(): void {
     passwordHash: hashPassword(envPassword),
     role: 'Admin',
     status: 'Active' as const,
+    tenantId: 'ten_default',
+    mfaEnabled: true,
     createdAt: new Date().toISOString(),
   };
   db.users.push(adminUser);
@@ -449,6 +713,7 @@ interface AuthedRequest extends Request {
     email: string;
     name: string;
     role: string;
+    tenantId: string;
   };
 }
 
@@ -464,7 +729,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Session expired or invalid token. Please sign in again.' });
     return;
   }
-  // Always verify live user record and role from the server database
+  // Always verify live user record, session revocation, role, and tenant status from server database
   const db = readDb();
   const liveUser = db.users.find((u) => u.id === decoded.userId);
   if (!liveUser) {
@@ -475,11 +740,24 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
     return;
   }
+  if (liveUser.sessionValidAfter && (!decoded.iat || decoded.iat < liveUser.sessionValidAfter)) {
+    res.status(401).json({ error: 'Your session was revoked by an administrator. Please sign in again.' });
+    return;
+  }
+  const tenantId = liveUser.tenantId || 'ten_default';
+  const tenant = (db.tenants || []).find((t) => t.id === tenantId);
+  if (liveUser.role !== 'Admin' && tenant && (tenant.status === 'Suspended' || tenant.status === 'Closed')) {
+    res.status(403).json({
+      error: `Organization "${tenant.name}" is ${tenant.status.toLowerCase()}. Access is blocked under tenant policy.`,
+    });
+    return;
+  }
   req.authUser = {
     userId: liveUser.id,
     email: liveUser.email,
     name: liveUser.name,
     role: liveUser.role,
+    tenantId,
   };
   next();
 }
@@ -499,6 +777,10 @@ function safeUserResponse(u: DatabaseSchema['users'][number]) {
     email: u.email,
     role: u.role,
     status: u.status || 'Active',
+    tenantId: u.tenantId || 'ten_default',
+    mfaEnabled: Boolean(u.mfaEnabled),
+    sessionValidAfter: u.sessionValidAfter,
+    lastLoginAt: u.lastLoginAt,
     createdAt: u.createdAt,
   };
 }
@@ -565,6 +847,8 @@ app.post('/api/auth/setup-admin', (req, res) => {
     passwordHash: hashPassword(cleanPassword),
     role: 'Admin',
     status: 'Active' as const,
+    tenantId: 'ten_default',
+    mfaEnabled: true,
     createdAt: new Date().toISOString(),
   };
 
@@ -607,6 +891,17 @@ app.post('/api/auth/register', (req, res) => {
     return res.status(400).json({ error: 'An account with this email is already registered.' });
   }
 
+  const defaultTenant = (db.tenants || []).find((t) => t.id === 'ten_default') || db.tenants?.[0];
+  if (defaultTenant) {
+    const plan = (db.plans || []).find((pl) => pl.id === defaultTenant.planId);
+    const memberCount = db.users.filter((u) => (u.tenantId || 'ten_default') === defaultTenant.id).length;
+    if (plan && memberCount >= plan.maxMembers) {
+      return res.status(400).json({
+        error: `Organization "${defaultTenant.name}" has reached its ${plan.name} plan member quota (${plan.maxMembers}).`,
+      });
+    }
+  }
+
   const newUser = {
     id: `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     name: cleanName,
@@ -614,6 +909,8 @@ app.post('/api/auth/register', (req, res) => {
     passwordHash: hashPassword(cleanPassword),
     role: 'BIM Engineer',
     status: 'Active' as const,
+    tenantId: defaultTenant?.id || 'ten_default',
+    mfaEnabled: false,
     createdAt: new Date().toISOString(),
   };
 
@@ -657,6 +954,15 @@ app.post('/api/auth/login', (req, res) => {
   if (user.status === 'Suspended') {
     return res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
   }
+  const userTenant = (db.tenants || []).find((t) => t.id === (user.tenantId || 'ten_default'));
+  if (user.role !== 'Admin' && userTenant && (userTenant.status === 'Suspended' || userTenant.status === 'Closed')) {
+    return res.status(403).json({
+      error: `Your organization "${userTenant.name}" is ${userTenant.status.toLowerCase()}. Please contact platform support.`,
+    });
+  }
+
+  user.lastLoginAt = new Date().toISOString();
+  writeDb(db);
 
   const token = signToken({
     userId: user.id,
@@ -752,10 +1058,21 @@ app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const db = readDb();
+  const tenantId = req.authUser!.tenantId || 'ten_default';
+  const tenant = (db.tenants || []).find((t) => t.id === tenantId);
+  const plan = tenant ? (db.plans || []).find((pl) => pl.id === tenant.planId) : undefined;
+  const tenantProjectCount = db.projects.filter((p) => (p.tenantId || 'ten_default') === tenantId).length;
+  if (plan && tenantProjectCount >= plan.maxProjects) {
+    return res.status(400).json({
+      error: `Project quota reached (${tenantProjectCount}/${plan.maxProjects}) for organization "${tenant?.name || tenantId}" on ${plan.name}.`,
+    });
+  }
+
   const now = new Date().toISOString();
   const newProj = {
     id: `proj_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
     ownerId: req.authUser!.userId,
+    tenantId,
     name: cleanName,
     description: typeof description === 'string' ? description.trim().slice(0, 600) : '',
     buildingType: typeof buildingType === 'string' ? buildingType.trim() : 'Commercial',
@@ -840,19 +1157,42 @@ app.delete('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ================= IFC UPLOAD, VALIDATION & PARSING =================
+function getTenantAndPlan(db: DatabaseSchema, tenantId: string) {
+  const tenant = (db.tenants || []).find((t) => t.id === tenantId) || db.tenants?.[0];
+  const plan = tenant ? (db.plans || []).find((p) => p.id === tenant.planId) : undefined;
+  return { tenant, plan };
+}
+
+function getTenantStorageAndMonthlyJobs(db: DatabaseSchema, tenantId: string) {
+  const tenantProjIds = new Set(
+    db.projects.filter((p) => (p.tenantId || 'ten_default') === tenantId).map((p) => p.id)
+  );
+  const storageBytes = db.modelVersions
+    .filter((m) => tenantProjIds.has(m.projectId))
+    .reduce((acc, m) => acc + (m.byteSize || 0), 0);
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const monthlyJobsCount = db.processingJobs.filter(
+    (j) => (j.tenantId || 'ten_default') === tenantId && (j.createdAt || '').startsWith(currentMonth)
+  ).length;
+  return { storageBytes, monthlyJobsCount };
+}
+
 async function processAndStoreIfcBuffer(params: {
   db: DatabaseSchema;
   projectId: string;
   ownerId: string;
+  tenantId: string;
   filename: string;
   rawBuffer: Buffer;
   isSample: boolean;
 }) {
-  const { db, projectId, ownerId, filename, rawBuffer, isSample } = params;
+  const { db, projectId, ownerId, tenantId, filename, rawBuffer, isSample } = params;
   const safeBaseName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
   const jobId = `job_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
   const modelId = `mod_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-  const startedAt = new Date().toISOString();
+  const correlationId = createCorrelationId();
+  const startedMs = Date.now();
+  const startedAt = new Date(startedMs).toISOString();
 
   try {
     const { ifcBuffer, sha256 } = await extractIfcBufferFromUpload(rawBuffer, safeBaseName);
@@ -905,12 +1245,17 @@ async function processAndStoreIfcBuffer(params: {
     db.modelVersions.push(newModel);
     db.processingJobs.push({
       id: jobId,
+      correlationId,
+      tenantId,
       projectId,
       modelId,
       ownerId,
       filename: safeBaseName,
-      stage: 'Completed',
+      jobType: 'IFC_INGEST',
+      stage: 'READY',
       status: 'Completed',
+      attempts: 1,
+      durationMs: Math.max(1, Date.now() - startedMs),
       createdAt: startedAt,
       completedAt: new Date().toISOString(),
     });
@@ -933,17 +1278,22 @@ async function processAndStoreIfcBuffer(params: {
     );
     writeDb(db);
 
-    return { model: newModel, summary: parsed.summary };
+    return { model: newModel, summary: parsed.summary, correlationId };
   } catch (err: any) {
     db.processingJobs.push({
       id: jobId,
+      correlationId,
+      tenantId,
       projectId,
       modelId,
       ownerId,
       filename: safeBaseName,
-      stage: 'Failed',
+      jobType: 'IFC_INGEST',
+      stage: 'FAILED',
       status: 'Failed',
-      errorMessage: err?.message || 'IFC parsing failed.',
+      attempts: 1,
+      durationMs: Math.max(1, Date.now() - startedMs),
+      errorMessage: sanitizeErrorMessage(err),
       createdAt: startedAt,
       completedAt: new Date().toISOString(),
     });
@@ -964,23 +1314,41 @@ app.post('/api/projects/:id/upload', requireAuth, async (req: AuthedRequest, res
 
   try {
     const rawBuffer = Buffer.from(fileBase64, 'base64');
-    const maxBytes = (db.systemSettings?.maxUploadSizeMb || 50) * 1024 * 1024;
-    if (rawBuffer.byteLength > maxBytes) {
+    const tenantId = proj.tenantId || req.authUser!.tenantId || 'ten_default';
+    const { tenant, plan } = getTenantAndPlan(db, tenantId);
+    const { storageBytes, monthlyJobsCount } = getTenantStorageAndMonthlyJobs(db, tenantId);
+
+    const globalLimitMb = db.systemSettings?.maxUploadSizeMb || 50;
+    const planLimitMb = plan?.maxFileSizeMb || globalLimitMb;
+    const effectiveLimitMb = Math.min(globalLimitMb, planLimitMb);
+    if (rawBuffer.byteLength > effectiveLimitMb * 1024 * 1024) {
       return res.status(400).json({
-        error: `File exceeds the administrator maximum upload limit of ${db.systemSettings?.maxUploadSizeMb || 50} MB.`,
+        error: `File exceeds the maximum allowed upload size (${effectiveLimitMb} MB for ${plan?.name || 'current settings'}).`,
       });
     }
+    if (plan && storageBytes + rawBuffer.byteLength > plan.maxStorageMb * 1024 * 1024) {
+      return res.status(400).json({
+        error: `Organization "${tenant?.name || tenantId}" storage quota exceeded (${formatBytes(storageBytes)} / ${plan.maxStorageMb} MB).`,
+      });
+    }
+    if (plan && monthlyJobsCount >= plan.monthlyProcessingLimit) {
+      return res.status(400).json({
+        error: `Monthly processing limit reached (${monthlyJobsCount}/${plan.monthlyProcessingLimit}) for "${tenant?.name || tenantId}".`,
+      });
+    }
+
     const result = await processAndStoreIfcBuffer({
       db,
       projectId: proj.id,
       ownerId: req.authUser!.userId,
+      tenantId,
       filename,
       rawBuffer,
       isSample: false,
     });
     res.status(201).json({ success: true, ...result });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Failed to validate or parse IFC file.' });
+    res.status(400).json({ error: sanitizeErrorMessage(err) });
   }
 });
 
@@ -990,19 +1358,21 @@ app.post('/api/projects/:id/load-sample', requireAuth, async (req: AuthedRequest
   if (!proj) return res.status(404).json({ error: 'Project not found or access denied.' });
 
   try {
+    const tenantId = proj.tenantId || req.authUser!.tenantId || 'ten_default';
     const sampleText = generateSampleIfcContent();
     const rawBuffer = Buffer.from(sampleText, 'utf-8');
     const result = await processAndStoreIfcBuffer({
       db,
       projectId: proj.id,
       ownerId: req.authUser!.userId,
+      tenantId,
       filename: 'Sample_MEP_Coordination_Demo.ifc',
       rawBuffer,
       isSample: true,
     });
     res.status(201).json({ success: true, ...result });
   } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Failed to load sample IFC model.' });
+    res.status(400).json({ error: sanitizeErrorMessage(err) });
   }
 });
 
@@ -1025,6 +1395,19 @@ app.post('/api/models/:id/detect-clashes', requireAuth, (req: AuthedRequest, res
   const model = db.modelVersions.find((m) => m.id === req.params.id && m.ownerId === req.authUser!.userId);
   if (!model) return res.status(404).json({ error: 'Model not found or access denied.' });
 
+  const proj = db.projects.find((p) => p.id === model.projectId);
+  const tenantId = proj?.tenantId || req.authUser!.tenantId || 'ten_default';
+  const { tenant, plan } = getTenantAndPlan(db, tenantId);
+  const { monthlyJobsCount } = getTenantStorageAndMonthlyJobs(db, tenantId);
+  if (plan && monthlyJobsCount >= plan.monthlyProcessingLimit) {
+    return res.status(400).json({
+      error: `Monthly processing quota reached (${monthlyJobsCount}/${plan.monthlyProcessingLimit}) for "${tenant?.name || tenantId}".`,
+    });
+  }
+
+  const startedMs = Date.now();
+  const startedAt = new Date(startedMs).toISOString();
+  const correlationId = createCorrelationId();
   const toleranceMeters =
     typeof req.body?.toleranceMeters === 'number' && req.body.toleranceMeters >= 0 && req.body.toleranceMeters <= 0.5
       ? req.body.toleranceMeters
@@ -1044,9 +1427,10 @@ app.post('/api/models/:id/detect-clashes', requireAuth, (req: AuthedRequest, res
     toleranceMeters,
   });
 
-  // Preserve historical clash runs, store new run + detected clashes
+  // Preserve historical clash runs, store new run + detected clashes + durable processing job
   const runRecord = {
     id: clashRunId,
+    correlationId,
     projectId: model.projectId,
     modelId: model.id,
     ownerId: req.authUser!.userId,
@@ -1060,6 +1444,22 @@ app.post('/api/models/:id/detect-clashes', requireAuth, (req: AuthedRequest, res
 
   db.clashRuns.push(runRecord);
   db.clashes.push(...detection.clashes);
+  db.processingJobs.push({
+    id: `job_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    correlationId,
+    tenantId,
+    projectId: model.projectId,
+    modelId: model.id,
+    ownerId: req.authUser!.userId,
+    filename: model.filename,
+    jobType: 'CLASH_RUN',
+    stage: 'READY',
+    status: 'Completed',
+    attempts: 1,
+    durationMs: Math.max(1, Date.now() - startedMs),
+    createdAt: startedAt,
+    completedAt: new Date().toISOString(),
+  });
 
   logActivity(
     db,
@@ -1296,12 +1696,27 @@ app.get('/api/dashboard/stats', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ================= ADMIN PANEL ROUTES (SERVER-SIDE RBAC ENFORCED) =================
+function adminActor(req: AuthedRequest) {
+  return {
+    userId: req.authUser!.userId,
+    name: req.authUser!.name,
+    email: req.authUser!.email,
+  };
+}
+
 app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, res) => {
   const db = readDb();
+  const tenants = db.tenants || defaultTenants();
+  const plans = db.plans || defaultPlans();
+  const auditEvents = db.auditEvents || [];
+
   const userById = new Map(db.users.map((u) => [u.id, u]));
   const projectById = new Map(db.projects.map((p) => [p.id, p]));
+  const tenantById = new Map(tenants.map((t) => [t.id, t]));
+  const planById = new Map(plans.map((p) => [p.id, p]));
 
   const totalStorageBytes = db.modelVersions.reduce((acc, m) => acc + (m.byteSize || 0), 0);
+  const currentMonth = new Date().toISOString().slice(0, 7);
 
   const severityDistribution = [
     { name: 'Critical', count: db.clashes.filter((c) => c.severity === 'Critical').length, fill: '#dc2626' },
@@ -1323,8 +1738,40 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, 
     issues: db.issues.filter((i) => i.projectId === p.id).length,
   }));
 
+  const enrichedTenants = tenants.map((t) => {
+    const plan = planById.get(t.planId);
+    const tenantProjects = db.projects.filter((p) => (p.tenantId || 'ten_default') === t.id);
+    const projIdSet = new Set(tenantProjects.map((p) => p.id));
+    const tenantModels = db.modelVersions.filter((m) => projIdSet.has(m.projectId));
+    const storageBytes = tenantModels.reduce((sum, m) => sum + (m.byteSize || 0), 0);
+    const memberCount = db.users.filter((u) => (u.tenantId || 'ten_default') === t.id).length;
+    const monthlyJobsCount = db.processingJobs.filter(
+      (j) => (j.tenantId || 'ten_default') === t.id && (j.createdAt || '').startsWith(currentMonth)
+    ).length;
+    return {
+      ...t,
+      planName: plan?.name || 'Custom',
+      quotas: plan || null,
+      memberCount,
+      projectCount: tenantProjects.length,
+      modelCount: tenantModels.length,
+      storageBytes,
+      storageFormatted: formatBytes(storageBytes),
+      monthlyJobsCount,
+    };
+  });
+
+  const dbBytes = fs.existsSync(DB_FILE) ? fs.statSync(DB_FILE).size : 0;
+  const queueDepth = db.processingJobs.filter((j) => j.status === 'Queued' || j.status === 'Processing').length;
+  const failedJobs = db.processingJobs.filter((j) => j.status === 'Failed').length;
+
   res.json({
     kpis: {
+      totalTenants: tenants.length,
+      activeTenants: tenants.filter((t) => t.status === 'Active').length,
+      trialTenants: tenants.filter((t) => t.status === 'Trial').length,
+      suspendedTenants: tenants.filter((t) => t.status === 'Suspended').length,
+      closedTenants: tenants.filter((t) => t.status === 'Closed').length,
       totalUsers: db.users.length,
       activeUsers: db.users.filter((u) => u.status !== 'Suspended').length,
       suspendedUsers: db.users.filter((u) => u.status === 'Suspended').length,
@@ -1332,7 +1779,9 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, 
       totalProjects: db.projects.length,
       totalModels: db.modelVersions.length,
       completedModels: db.modelVersions.filter((m) => m.status === 'Completed').length,
-      failedJobs: db.processingJobs.filter((j) => j.status === 'Failed').length,
+      totalJobs: db.processingJobs.length,
+      queueDepth,
+      failedJobs,
       totalElements: db.modelElements.length,
       totalClashes: db.clashes.length,
       openClashes: db.clashes.filter((c) => c.status === 'Open').length,
@@ -1341,23 +1790,87 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, 
       openIssues: db.issues.filter((i) => i.status !== 'Resolved').length,
       resolvedIssues: db.issues.filter((i) => i.status === 'Resolved').length,
       totalReports: db.reports.length,
+      totalAuditEvents: auditEvents.length,
+      highRiskAuditEvents: auditEvents.filter((a) => a.severity === 'high').length,
       totalStorageBytes,
       totalStorageFormatted: formatBytes(totalStorageBytes),
+    },
+    serviceHealth: {
+      uptimeSeconds: Math.floor(process.uptime()),
+      refreshedAt: new Date().toISOString(),
+      queueDepth,
+      failedJobs,
+      storageDirOk: fs.existsSync(UPLOADS_DIR),
+      webIfcReady: true,
+      dbBytes,
+      dbFormatted: formatBytes(dbBytes),
+    },
+    storageBreakdown: {
+      byCategory: [
+        {
+          category: 'Source IFC Models',
+          count: db.modelVersions.length,
+          bytes: totalStorageBytes,
+          formatted: formatBytes(totalStorageBytes),
+          retentionDays: db.systemSettings?.sourceIfcRetentionDays ?? 365,
+        },
+        {
+          category: 'Derived Geometry Elements',
+          count: db.modelElements.length,
+          bytes: db.modelElements.length * 420,
+          formatted: formatBytes(db.modelElements.length * 420),
+          retentionDays: db.systemSettings?.derivedGeometryRetentionDays ?? 180,
+        },
+        {
+          category: 'Exported PDF Reports',
+          count: db.reports.length,
+          bytes: db.reports.length * 65536,
+          formatted: formatBytes(db.reports.length * 65536),
+          retentionDays: db.systemSettings?.reportsRetentionDays ?? 365,
+        },
+        {
+          category: 'Immutable Security Audit Events',
+          count: auditEvents.length,
+          bytes: auditEvents.length * 512,
+          formatted: formatBytes(auditEvents.length * 512),
+          retentionDays: db.systemSettings?.auditLogsRetentionDays ?? 1095,
+        },
+      ],
+      byTenant: enrichedTenants.map((t) => ({
+        tenantId: t.id,
+        tenantName: t.name,
+        status: t.status,
+        legalHold: t.legalHold,
+        planName: t.planName,
+        modelCount: t.modelCount,
+        byteSize: t.storageBytes,
+        storageFormatted: t.storageFormatted,
+        maxStorageMb: t.quotas?.maxStorageMb || 0,
+        retentionDays: t.quotas?.retentionDays || db.systemSettings?.sourceIfcRetentionDays || 365,
+      })),
     },
     charts: {
       severityDistribution,
       projectStatusOverview,
       projectClashBreakdown,
     },
-    users: db.users.map((u) => ({
-      ...safeUserResponse(u),
-      projectCount: db.projects.filter((p) => p.ownerId === u.id).length,
-      modelCount: db.modelVersions.filter((m) => m.ownerId === u.id).length,
-    })),
+    tenants: enrichedTenants,
+    plans,
+    users: db.users.map((u) => {
+      const t = tenantById.get(u.tenantId || 'ten_default');
+      return {
+        ...safeUserResponse(u),
+        tenantName: t?.name || 'Default Coordination Org',
+        projectCount: db.projects.filter((p) => p.ownerId === u.id).length,
+        modelCount: db.modelVersions.filter((m) => m.ownerId === u.id).length,
+      };
+    }),
     projects: db.projects.map((p) => {
       const owner = userById.get(p.ownerId);
+      const t = tenantById.get(p.tenantId || 'ten_default');
       return {
         ...p,
+        tenantName: t?.name || 'Default Coordination Org',
         ownerName: owner?.name || 'Unknown User',
         ownerEmail: owner?.email || '',
         modelCount: db.modelVersions.filter((m) => m.projectId === p.id).length,
@@ -1365,27 +1878,36 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, 
         openIssueCount: db.issues.filter((i) => i.projectId === p.id && i.status !== 'Resolved').length,
       };
     }),
-    models: db.modelVersions.map((m) => ({
-      id: m.id,
-      projectId: m.projectId,
-      projectName: projectById.get(m.projectId)?.name || 'Deleted Project',
-      ownerName: userById.get(m.ownerId)?.name || 'Unknown',
-      filename: m.filename,
-      fileSize: m.fileSize,
-      byteSize: m.byteSize,
-      schema: m.schema,
-      isSample: m.isSample,
-      status: m.status,
-      elementCount: m.elementCount,
-      elementsWithGeometry: m.elementsWithGeometry,
-      storeys: m.storeys,
-      uploadedAt: m.uploadedAt,
-    })),
-    processingJobs: db.processingJobs.map((j) => ({
-      ...j,
-      projectName: projectById.get(j.projectId)?.name || 'Deleted Project',
-      ownerName: userById.get(j.ownerId)?.name || 'Unknown',
-    })),
+    models: db.modelVersions.map((m) => {
+      const proj = projectById.get(m.projectId);
+      const t = proj ? tenantById.get(proj.tenantId || 'ten_default') : undefined;
+      return {
+        id: m.id,
+        projectId: m.projectId,
+        projectName: proj?.name || 'Deleted Project',
+        tenantName: t?.name || 'Default Coordination Org',
+        ownerName: userById.get(m.ownerId)?.name || 'Unknown',
+        filename: m.filename,
+        fileSize: m.fileSize,
+        byteSize: m.byteSize,
+        schema: m.schema,
+        isSample: m.isSample,
+        status: m.status,
+        elementCount: m.elementCount,
+        elementsWithGeometry: m.elementsWithGeometry,
+        storeys: m.storeys,
+        uploadedAt: m.uploadedAt,
+      };
+    }),
+    processingJobs: db.processingJobs.map((j) => {
+      const t = tenantById.get(j.tenantId || 'ten_default');
+      return {
+        ...j,
+        tenantName: t?.name || 'Default Coordination Org',
+        projectName: projectById.get(j.projectId)?.name || 'Deleted Project',
+        ownerName: userById.get(j.ownerId)?.name || 'Unknown',
+      };
+    }),
     clashes: db.clashes.map((c) => ({
       ...c,
       projectName: projectById.get(c.projectId)?.name || 'Deleted Project',
@@ -1405,13 +1927,202 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, 
       actorEmail: userById.get(act.ownerId)?.email || '',
       projectName: act.projectId ? projectById.get(act.projectId)?.name || '' : '',
     })),
+    auditEvents,
     rolePermissions: db.rolePermissions || defaultRolePermissions(),
     systemSettings: db.systemSettings || defaultSystemSettings(),
   });
 });
 
+// ---- Tenants Administration ----
+app.post('/api/admin/tenants', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const { name, slug, status, planId, billingContactEmail, legalHold, reason } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  const cleanEmail = typeof billingContactEmail === 'string' ? billingContactEmail.trim().toLowerCase() : '';
+  if (cleanName.length < 2 || cleanName.length > 100) {
+    return res.status(400).json({ error: 'Tenant name must be between 2 and 100 characters.' });
+  }
+  const db = readDb();
+  const plans = db.plans || defaultPlans();
+  const targetPlan = plans.find((p) => p.id === planId) || plans[0];
+  const generatedSlug = (typeof slug === 'string' && slug.trim() ? slug.trim() : cleanName)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 60);
+
+  if (!generatedSlug || (db.tenants || []).some((t) => t.slug === generatedSlug)) {
+    return res.status(400).json({ error: 'A tenant with this slug already exists or slug is invalid.' });
+  }
+
+  const now = new Date().toISOString();
+  const tenant: TenantRecord = {
+    id: `ten_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    name: cleanName,
+    slug: generatedSlug,
+    status: status === 'Trial' ? 'Trial' : 'Active',
+    planId: targetPlan.id,
+    legalHold: Boolean(legalHold),
+    billingContactEmail: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) ? cleanEmail : req.authUser!.email,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  if (!Array.isArray(db.tenants)) db.tenants = [];
+  db.tenants.push(tenant);
+  recordAuditEvent(db, adminActor(req), {
+    action: 'tenant.created',
+    targetType: 'tenant',
+    targetId: tenant.id,
+    targetLabel: tenant.name,
+    tenantId: tenant.id,
+    severity: 'info',
+    reason: typeof reason === 'string' && reason.trim() ? reason.trim() : `Provisioned tenant (${tenant.status}) on ${targetPlan.name}`,
+  });
+  logActivity(db, req.authUser!.userId, 'admin', `Provisioned organization "${tenant.name}"`);
+  writeDb(db);
+  res.status(201).json({ tenant });
+});
+
+app.put('/api/admin/tenants/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const tenant = (db.tenants || []).find((t) => t.id === req.params.id);
+  if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
+
+  const { name, status, planId, legalHold, billingContactEmail, reason } = req.body || {};
+  const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+
+  if (['Suspended', 'Closed'].includes(status) && status !== tenant.status) {
+    if (cleanReason.length < 3) {
+      return res.status(400).json({ error: `A mandatory audit reason (3+ chars) is required to set tenant status to ${status}.` });
+    }
+    if (status === 'Closed' && tenant.legalHold) {
+      return res.status(400).json({ error: 'Controlled closure blocked: tenant has an active Legal Hold.' });
+    }
+    if (tenant.id === 'ten_default') {
+      const hasDefaultAdmin = db.users.some((u) => u.role === 'Admin' && (u.tenantId || 'ten_default') === 'ten_default');
+      if (hasDefaultAdmin && status === 'Closed') {
+        return res.status(400).json({ error: 'Cannot close the primary platform organization holding active platform administrators.' });
+      }
+    }
+  }
+
+  const changes: string[] = [];
+  let highRisk = false;
+  if (typeof name === 'string' && name.trim().length >= 2 && name.trim() !== tenant.name) {
+    tenant.name = name.trim().slice(0, 100);
+    changes.push(`name="${tenant.name}"`);
+  }
+  if (typeof billingContactEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(billingContactEmail.trim())) {
+    tenant.billingContactEmail = billingContactEmail.trim().toLowerCase();
+    changes.push('billingContact');
+  }
+  if (typeof planId === 'string' && planId !== tenant.planId) {
+    const plan = (db.plans || []).find((p) => p.id === planId);
+    if (!plan) return res.status(400).json({ error: 'Selected plan does not exist.' });
+    tenant.planId = plan.id;
+    changes.push(`plan -> ${plan.name}`);
+  }
+  if (typeof legalHold === 'boolean' && legalHold !== tenant.legalHold) {
+    tenant.legalHold = legalHold;
+    highRisk = true;
+    changes.push(`legalHold -> ${legalHold}`);
+  }
+  if (['Active', 'Trial', 'Suspended', 'Closed'].includes(status) && status !== tenant.status) {
+    if (tenant.status === 'Closed' && status !== 'Closed') {
+      return res.status(400).json({ error: 'Closed organizations cannot be reopened directly.' });
+    }
+    tenant.status = status;
+    if (status === 'Suspended') tenant.suspendedReason = cleanReason;
+    if (status === 'Active' || status === 'Trial') tenant.suspendedReason = undefined;
+    if (status === 'Closed') tenant.closedAt = new Date().toISOString();
+    if (['Suspended', 'Closed', 'Active'].includes(status)) highRisk = true;
+    changes.push(`status -> ${status}`);
+  }
+
+  if (changes.length > 0) {
+    tenant.updatedAt = new Date().toISOString();
+    recordAuditEvent(db, adminActor(req), {
+      action: status === 'Suspended' ? 'tenant.suspended' : status === 'Closed' ? 'tenant.closed' : 'tenant.updated',
+      targetType: 'tenant',
+      targetId: tenant.id,
+      targetLabel: tenant.name,
+      tenantId: tenant.id,
+      severity: highRisk ? 'high' : 'info',
+      reason: cleanReason || `Updated tenant settings: ${changes.join(', ')}`,
+    });
+    logActivity(db, req.authUser!.userId, 'admin', `Updated organization "${tenant.name}": ${changes.join(', ')}`);
+    writeDb(db);
+  }
+  res.json({ tenant });
+});
+
+// ---- Plans & Quotas Administration ----
+app.post('/api/admin/plans', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const { name, maxMembers, maxProjects, maxFileSizeMb, maxStorageMb, maxConcurrentJobs, monthlyProcessingLimit, retentionDays, reason } = req.body || {};
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  if (cleanName.length < 2 || cleanName.length > 60) {
+    return res.status(400).json({ error: 'Plan name must be between 2 and 60 characters.' });
+  }
+  const db = readDb();
+  if (!Array.isArray(db.plans)) db.plans = defaultPlans();
+  const plan: PlanRecord = {
+    id: `plan_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    name: cleanName,
+    maxMembers: Math.min(Math.max(Number(maxMembers) || 10, 1), 10000),
+    maxProjects: Math.min(Math.max(Number(maxProjects) || 25, 1), 10000),
+    maxFileSizeMb: Math.min(Math.max(Number(maxFileSizeMb) || 50, 5), 1000),
+    maxStorageMb: Math.min(Math.max(Number(maxStorageMb) || 2048, 50), 1000000),
+    maxConcurrentJobs: Math.min(Math.max(Number(maxConcurrentJobs) || 3, 1), 100),
+    monthlyProcessingLimit: Math.min(Math.max(Number(monthlyProcessingLimit) || 200, 1), 100000),
+    retentionDays: Math.min(Math.max(Number(retentionDays) || 365, 7), 3650),
+    createdAt: new Date().toISOString(),
+  };
+  db.plans.push(plan);
+  recordAuditEvent(db, adminActor(req), {
+    action: 'plan.created',
+    targetType: 'plan',
+    targetId: plan.id,
+    targetLabel: plan.name,
+    severity: 'info',
+    reason: typeof reason === 'string' && reason.trim() ? reason.trim() : `Created plan "${plan.name}"`,
+  });
+  writeDb(db);
+  res.status(201).json({ plan });
+});
+
+app.put('/api/admin/plans/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const plan = (db.plans || []).find((p) => p.id === req.params.id);
+  if (!plan) return res.status(404).json({ error: 'Plan not found.' });
+
+  const { name, maxMembers, maxProjects, maxFileSizeMb, maxStorageMb, maxConcurrentJobs, monthlyProcessingLimit, retentionDays, reason } = req.body || {};
+  if (typeof name === 'string' && name.trim().length >= 2) plan.name = name.trim().slice(0, 60);
+  if (typeof maxMembers === 'number' && Number.isFinite(maxMembers)) plan.maxMembers = Math.min(Math.max(Math.round(maxMembers), 1), 10000);
+  if (typeof maxProjects === 'number' && Number.isFinite(maxProjects)) plan.maxProjects = Math.min(Math.max(Math.round(maxProjects), 1), 10000);
+  if (typeof maxFileSizeMb === 'number' && Number.isFinite(maxFileSizeMb)) plan.maxFileSizeMb = Math.min(Math.max(Math.round(maxFileSizeMb), 5), 1000);
+  if (typeof maxStorageMb === 'number' && Number.isFinite(maxStorageMb)) plan.maxStorageMb = Math.min(Math.max(Math.round(maxStorageMb), 50), 1000000);
+  if (typeof maxConcurrentJobs === 'number' && Number.isFinite(maxConcurrentJobs)) plan.maxConcurrentJobs = Math.min(Math.max(Math.round(maxConcurrentJobs), 1), 100);
+  if (typeof monthlyProcessingLimit === 'number' && Number.isFinite(monthlyProcessingLimit)) {
+    plan.monthlyProcessingLimit = Math.min(Math.max(Math.round(monthlyProcessingLimit), 1), 100000);
+  }
+  if (typeof retentionDays === 'number' && Number.isFinite(retentionDays)) plan.retentionDays = Math.min(Math.max(Math.round(retentionDays), 7), 3650);
+
+  recordAuditEvent(db, adminActor(req), {
+    action: 'plan.updated',
+    targetType: 'plan',
+    targetId: plan.id,
+    targetLabel: plan.name,
+    severity: 'high',
+    reason: typeof reason === 'string' && reason.trim() ? reason.trim() : `Updated quota entitlements on plan "${plan.name}"`,
+  });
+  logActivity(db, req.authUser!.userId, 'admin', `Updated plan quotas for "${plan.name}"`);
+  writeDb(db);
+  res.json({ plan });
+});
+
+// ---- Global Users & Sessions ----
 app.post('/api/admin/users', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const { name, email, password, role } = req.body || {};
+  const { name, email, password, role, tenantId, mfaEnabled } = req.body || {};
   const cleanName = typeof name === 'string' ? name.trim() : '';
   const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
   const cleanPassword = typeof password === 'string' ? password : '';
@@ -1432,6 +2143,9 @@ app.post('/api/admin/users', requireAuth, requireAdmin, (req: AuthedRequest, res
     return res.status(400).json({ error: 'An account with this email already exists.' });
   }
 
+  const resolvedTenantId =
+    typeof tenantId === 'string' && (db.tenants || []).some((t) => t.id === tenantId) ? tenantId : 'ten_default';
+
   const newUser = {
     id: `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     name: cleanName,
@@ -1439,10 +2153,21 @@ app.post('/api/admin/users', requireAuth, requireAdmin, (req: AuthedRequest, res
     passwordHash: hashPassword(cleanPassword),
     role: validRole,
     status: 'Active' as const,
+    tenantId: resolvedTenantId,
+    mfaEnabled: typeof mfaEnabled === 'boolean' ? mfaEnabled : validRole === 'Admin',
     createdAt: new Date().toISOString(),
   };
 
   db.users.push(newUser);
+  recordAuditEvent(db, adminActor(req), {
+    action: 'user.created',
+    targetType: 'user',
+    targetId: newUser.id,
+    targetLabel: newUser.email,
+    tenantId: resolvedTenantId,
+    severity: validRole === 'Admin' ? 'high' : 'info',
+    reason: `Provisioned user account (${validRole})`,
+  });
   logActivity(db, req.authUser!.userId, 'admin', `Admin created user ${newUser.email} (${newUser.role})`);
   writeDb(db);
   res.status(201).json({ user: safeUserResponse(newUser) });
@@ -1453,7 +2178,7 @@ app.put('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, 
   const target = db.users.find((u) => u.id === req.params.id);
   if (!target) return res.status(404).json({ error: 'User not found.' });
 
-  const { role, status, name } = req.body || {};
+  const { role, status, name, tenantId, mfaEnabled, reason } = req.body || {};
   const activeAdmins = db.users.filter((u) => u.role === 'Admin' && u.status !== 'Suspended');
 
   if (target.role === 'Admin' && activeAdmins.length <= 1) {
@@ -1463,24 +2188,76 @@ app.put('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, 
   }
 
   const changes: string[] = [];
-  if (typeof name === 'string' && name.trim().length >= 2) {
+  let highRisk = false;
+  if (typeof name === 'string' && name.trim().length >= 2 && name.trim() !== target.name) {
     target.name = name.trim().slice(0, 80);
     changes.push(`name="${target.name}"`);
   }
   if (['Admin', 'BIM Coordinator', 'BIM Engineer'].includes(role) && role !== target.role) {
     changes.push(`role ${target.role} -> ${role}`);
     target.role = role;
+    highRisk = true;
   }
   if (['Active', 'Suspended'].includes(status) && status !== (target.status || 'Active')) {
     changes.push(`status -> ${status}`);
     target.status = status;
+    if (status === 'Suspended') {
+      target.sessionValidAfter = Date.now();
+    }
+    highRisk = true;
+  }
+  if (typeof tenantId === 'string' && tenantId !== (target.tenantId || 'ten_default')) {
+    if (!(db.tenants || []).some((t) => t.id === tenantId)) {
+      return res.status(400).json({ error: 'Target tenant does not exist.' });
+    }
+    target.tenantId = tenantId;
+    changes.push(`tenant -> ${tenantId}`);
+  }
+  if (typeof mfaEnabled === 'boolean' && mfaEnabled !== Boolean(target.mfaEnabled)) {
+    target.mfaEnabled = mfaEnabled;
+    changes.push(`MFA -> ${mfaEnabled ? 'Enabled' : 'Disabled'}`);
+    highRisk = true;
   }
 
   if (changes.length > 0) {
+    recordAuditEvent(db, adminActor(req), {
+      action: 'user.updated',
+      targetType: 'user',
+      targetId: target.id,
+      targetLabel: target.email,
+      tenantId: target.tenantId || 'ten_default',
+      severity: highRisk ? 'high' : 'info',
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim() : `Updated account: ${changes.join(', ')}`,
+    });
     logActivity(db, req.authUser!.userId, 'admin', `Updated user ${target.email}: ${changes.join(', ')}`);
     writeDb(db);
   }
   res.json({ user: safeUserResponse(target) });
+});
+
+app.post('/api/admin/users/:id/revoke-sessions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const target = db.users.find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+
+  const cleanReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (cleanReason.length < 3) {
+    return res.status(400).json({ error: 'Please provide an audit reason (3+ chars) for revoking user sessions.' });
+  }
+
+  target.sessionValidAfter = Date.now();
+  recordAuditEvent(db, adminActor(req), {
+    action: 'user.sessions_revoked',
+    targetType: 'user',
+    targetId: target.id,
+    targetLabel: target.email,
+    tenantId: target.tenantId || 'ten_default',
+    severity: 'high',
+    reason: cleanReason,
+  });
+  logActivity(db, req.authUser!.userId, 'admin', `Revoked active sessions for ${target.email}`);
+  writeDb(db);
+  res.json({ success: true, user: safeUserResponse(target) });
 });
 
 app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
@@ -1494,6 +2271,10 @@ app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedReques
   if (target.role === 'Admin' && db.users.filter((u) => u.role === 'Admin').length <= 1) {
     return res.status(400).json({ error: 'Cannot delete the last remaining Administrator.' });
   }
+
+  const cleanReason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+    ? req.body.reason.trim()
+    : 'Account removal executed from Admin console';
 
   // Safely clean up user's projects and stored IFC files
   const ownedProjectIds = new Set(db.projects.filter((p) => p.ownerId === target.id).map((p) => p.id));
@@ -1514,7 +2295,301 @@ app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedReques
   db.comments = db.comments.filter((c) => c.ownerId !== target.id && !ownedProjectIds.has(c.projectId));
   db.reports = db.reports.filter((r) => r.ownerId !== target.id && !ownedProjectIds.has(r.projectId));
 
+  recordAuditEvent(db, adminActor(req), {
+    action: 'user.deleted',
+    targetType: 'user',
+    targetId: target.id,
+    targetLabel: target.email,
+    tenantId: target.tenantId || 'ten_default',
+    severity: 'high',
+    reason: cleanReason,
+  });
   logActivity(db, req.authUser!.userId, 'admin', `Deleted user account ${target.email}`);
+  writeDb(db);
+  res.json({ success: true });
+});
+
+// ---- Job Operations Console ----
+app.post('/api/admin/jobs/:id/retry', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  const db = readDb();
+  const job = db.processingJobs.find((j) => j.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'Processing job not found.' });
+
+  if (job.status !== 'Failed' && job.status !== 'Cancelled') {
+    return res.status(400).json({ error: `Cannot retry job in "${job.status}" state. Only Failed or Cancelled jobs may be retried.` });
+  }
+
+  const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+    ? req.body.reason.trim()
+    : 'Manual retry triggered by operations admin';
+  const startedMs = Date.now();
+
+  if (job.jobType === 'CLASH_RUN') {
+    const model = db.modelVersions.find((m) => m.id === job.modelId);
+    if (!model) return res.status(404).json({ error: 'Associated model version no longer exists.' });
+
+    const elements = db.modelElements.filter((e) => e.modelId === model.id);
+    const clashRunId = `run_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const detection = detectBoundingBoxClashes({
+      elements,
+      projectId: model.projectId,
+      modelId: model.id,
+      ownerId: job.ownerId,
+      clashRunId,
+      toleranceMeters: (db.systemSettings?.defaultToleranceMm ?? 1) / 1000,
+    });
+    db.clashRuns.push({
+      id: clashRunId,
+      correlationId: job.correlationId || createCorrelationId(),
+      projectId: model.projectId,
+      modelId: model.id,
+      ownerId: job.ownerId,
+      eligibleElementsCount: detection.eligibleElementsCount,
+      pairsEvaluated: detection.pairsEvaluated,
+      clashesDetected: detection.clashes.length,
+      toleranceMeters: (db.systemSettings?.defaultToleranceMm ?? 1) / 1000,
+      method: 'Approximate AABB Bounding-Box Overlap',
+      createdAt: new Date().toISOString(),
+    });
+    db.clashes.push(...detection.clashes);
+    job.attempts = (job.attempts || 1) + 1;
+    job.status = 'Completed';
+    job.stage = 'READY';
+    job.errorMessage = undefined;
+    job.durationMs = Math.max(1, Date.now() - startedMs);
+    job.completedAt = new Date().toISOString();
+
+    recordAuditEvent(db, adminActor(req), {
+      action: 'job.retried',
+      targetType: 'job',
+      targetId: job.id,
+      targetLabel: `${job.jobType} • ${job.filename}`,
+      tenantId: job.tenantId,
+      severity: 'info',
+      reason,
+      correlationId: job.correlationId,
+    });
+    writeDb(db);
+    return res.json({ success: true, job });
+  }
+
+  // IFC_INGEST retry
+  const model = db.modelVersions.find((m) => m.id === job.modelId);
+  if (!model || !model.safePath || !fs.existsSync(model.safePath)) {
+    return res.status(400).json({
+      error: 'Source IFC file is not available in storage (initial validation rejected payload). Please ask the owner to re-upload the IFC model.',
+    });
+  }
+
+  try {
+    const rawBuffer = fs.readFileSync(model.safePath);
+    const { ifcBuffer, sha256 } = await extractIfcBufferFromUpload(rawBuffer, model.filename);
+    const parsed = await parseIfcModel(ifcBuffer, sha256);
+
+    db.modelElements = db.modelElements.filter((e) => e.modelId !== model.id);
+    for (const el of parsed.elements) {
+      db.modelElements.push({
+        ...el,
+        projectId: model.projectId,
+        modelId: model.id,
+        ownerId: model.ownerId,
+      });
+    }
+    model.elementCount = parsed.summary.totalElements;
+    model.elementsWithGeometry = parsed.summary.elementsWithGeometry;
+    model.storeys = parsed.storeys;
+    model.categorySummary = parsed.summary.byCategory;
+    model.spatialStructure = parsed.spatialStructure;
+    model.status = 'Completed';
+
+    job.attempts = (job.attempts || 1) + 1;
+    job.status = 'Completed';
+    job.stage = 'READY';
+    job.errorMessage = undefined;
+    job.durationMs = Math.max(1, Date.now() - startedMs);
+    job.completedAt = new Date().toISOString();
+
+    recordAuditEvent(db, adminActor(req), {
+      action: 'job.retried',
+      targetType: 'job',
+      targetId: job.id,
+      targetLabel: `${job.jobType || 'IFC_INGEST'} • ${job.filename}`,
+      tenantId: job.tenantId,
+      severity: 'info',
+      reason,
+      correlationId: job.correlationId,
+    });
+    writeDb(db);
+    res.json({ success: true, job });
+  } catch (err: any) {
+    job.attempts = (job.attempts || 1) + 1;
+    job.errorMessage = sanitizeErrorMessage(err);
+    job.durationMs = Math.max(1, Date.now() - startedMs);
+    job.completedAt = new Date().toISOString();
+    writeDb(db);
+    res.status(400).json({ error: job.errorMessage });
+  }
+});
+
+app.post('/api/admin/jobs/:id/cancel', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const job = db.processingJobs.find((j) => j.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'Processing job not found.' });
+
+  if (job.status !== 'Queued' && job.status !== 'Processing') {
+    return res.status(400).json({ error: `Job is already in terminal state "${job.status}" and cannot be cancelled.` });
+  }
+
+  const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+    ? req.body.reason.trim()
+    : 'Queued job cancelled by operations admin';
+  job.status = 'Cancelled';
+  job.stage = 'CANCELLED';
+  job.completedAt = new Date().toISOString();
+
+  recordAuditEvent(db, adminActor(req), {
+    action: 'job.cancelled',
+    targetType: 'job',
+    targetId: job.id,
+    targetLabel: `${job.jobType || 'IFC_INGEST'} • ${job.filename}`,
+    tenantId: job.tenantId,
+    severity: 'high',
+    reason,
+    correlationId: job.correlationId,
+  });
+  writeDb(db);
+  res.json({ success: true, job });
+});
+
+// ---- Storage & Retention Cleanup (Respects Legal Hold) ----
+app.post('/api/admin/storage/cleanup', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const dryRun = req.body?.dryRun !== false;
+  const category = ['all', 'models', 'reports', 'logs'].includes(req.body?.category) ? req.body.category : 'all';
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
+  if (!dryRun && reason.length < 3) {
+    return res.status(400).json({ error: 'An explicit audit reason (3+ chars) is required to execute retention cleanup.' });
+  }
+
+  const tenants = db.tenants || defaultTenants();
+  const plans = db.plans || defaultPlans();
+  const tenantById = new Map(tenants.map((t) => [t.id, t]));
+  const planById = new Map(plans.map((p) => [p.id, p]));
+  const projectById = new Map(db.projects.map((p) => [p.id, p]));
+
+  const defaultIfcDays = db.systemSettings?.sourceIfcRetentionDays ?? 365;
+  const reportsDays = db.systemSettings?.reportsRetentionDays ?? 365;
+  const activityDays = 365;
+
+  const nowMs = Date.now();
+  const dayMs = 1000 * 60 * 60 * 24;
+
+  const expiredModelIds = new Set<string>();
+  let heldByLegalHoldCount = 0;
+  let reclaimableBytes = 0;
+
+  if (category === 'all' || category === 'models') {
+    for (const m of db.modelVersions) {
+      const proj = projectById.get(m.projectId);
+      const tenant = proj ? tenantById.get(proj.tenantId || 'ten_default') : undefined;
+      const plan = tenant ? planById.get(tenant.planId) : undefined;
+      const retentionDays = plan?.retentionDays || defaultIfcDays;
+      const ageDays = (nowMs - Date.parse(m.uploadedAt || '')) / dayMs;
+      if (Number.isFinite(ageDays) && ageDays > retentionDays) {
+        if (tenant?.legalHold) {
+          heldByLegalHoldCount += 1;
+        } else {
+          expiredModelIds.add(m.id);
+          reclaimableBytes += m.byteSize || 0;
+        }
+      }
+    }
+  }
+
+  const expiredReportIds = new Set<string>();
+  if (category === 'all' || category === 'reports') {
+    for (const r of db.reports) {
+      const proj = projectById.get(r.projectId);
+      const tenant = proj ? tenantById.get(proj.tenantId || 'ten_default') : undefined;
+      const ageDays = (nowMs - Date.parse(r.createdAt || '')) / dayMs;
+      if (Number.isFinite(ageDays) && ageDays > reportsDays) {
+        if (tenant?.legalHold) {
+          heldByLegalHoldCount += 1;
+        } else {
+          expiredReportIds.add(r.id);
+          reclaimableBytes += 65536;
+        }
+      }
+    }
+  }
+
+  const expiredLogIds = new Set<string>();
+  if (category === 'all' || category === 'logs') {
+    for (const a of db.activityLogs) {
+      const ageDays = (nowMs - Date.parse(a.timestamp || '')) / dayMs;
+      if (Number.isFinite(ageDays) && ageDays > activityDays) {
+        expiredLogIds.add(a.id);
+      }
+    }
+  }
+
+  if (!dryRun) {
+    for (const m of db.modelVersions) {
+      if (expiredModelIds.has(m.id)) {
+        safeUnlinkUploadedFile(m.safePath);
+      }
+    }
+    db.modelVersions = db.modelVersions.filter((m) => !expiredModelIds.has(m.id));
+    db.modelElements = db.modelElements.filter((e) => !expiredModelIds.has(e.modelId));
+    db.clashRuns = db.clashRuns.filter((r) => !expiredModelIds.has(r.modelId));
+    db.clashes = db.clashes.filter((c) => !expiredModelIds.has(c.modelId));
+    db.reports = db.reports.filter((r) => !expiredReportIds.has(r.id));
+    db.activityLogs = db.activityLogs.filter((a) => !expiredLogIds.has(a.id));
+
+    recordAuditEvent(db, adminActor(req), {
+      action: 'storage.cleanup_executed',
+      targetType: 'storage',
+      targetId: category,
+      targetLabel: `${expiredModelIds.size} models, ${expiredReportIds.size} reports, ${expiredLogIds.size} logs`,
+      severity: 'high',
+      reason,
+    });
+    logActivity(
+      db,
+      req.authUser!.userId,
+      'admin',
+      `Retention cleanup purged ${expiredModelIds.size} expired models and ${expiredReportIds.size} expired reports (${formatBytes(reclaimableBytes)} reclaimed)`
+    );
+    writeDb(db);
+  }
+
+  res.json({
+    dryRun,
+    category,
+    expiredModels: expiredModelIds.size,
+    expiredReports: expiredReportIds.size,
+    expiredLogs: expiredLogIds.size,
+    heldByLegalHoldCount,
+    reclaimableBytes,
+    reclaimableFormatted: formatBytes(reclaimableBytes),
+  });
+});
+
+app.post('/api/admin/audit/export-log', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const format = req.body?.format === 'json' ? 'JSON' : 'CSV';
+  const count = Number(req.body?.recordCount) || 0;
+  recordAuditEvent(db, adminActor(req), {
+    action: 'audit.exported',
+    targetType: 'audit',
+    targetId: format.toLowerCase(),
+    targetLabel: `${format} Export (${count} records)`,
+    severity: 'high',
+    reason: typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : `Admin downloaded ${format} security audit export`,
+  });
   writeDb(db);
   res.json({ success: true });
 });
@@ -1536,6 +2611,15 @@ app.put('/api/admin/projects/:id', requireAuth, requireAdmin, (req: AuthedReques
   }
   proj.updatedAt = new Date().toISOString();
 
+  recordAuditEvent(db, adminActor(req), {
+    action: 'project.updated',
+    targetType: 'project',
+    targetId: proj.id,
+    targetLabel: proj.name,
+    tenantId: proj.tenantId || 'ten_default',
+    severity: 'info',
+    reason: `Admin updated project status to ${proj.status}`,
+  });
   logActivity(db, req.authUser!.userId, 'admin', `Admin updated project "${proj.name}" (${proj.status})`, proj.id);
   writeDb(db);
   res.json(proj);
@@ -1545,6 +2629,11 @@ app.delete('/api/admin/projects/:id', requireAuth, requireAdmin, (req: AuthedReq
   const db = readDb();
   const proj = db.projects.find((p) => p.id === req.params.id);
   if (!proj) return res.status(404).json({ error: 'Project not found.' });
+
+  const tenant = (db.tenants || []).find((t) => t.id === (proj.tenantId || 'ten_default'));
+  if (tenant?.legalHold) {
+    return res.status(400).json({ error: `Project deletion blocked: Organization "${tenant.name}" is under Legal Hold.` });
+  }
 
   const pid = proj.id;
   for (const m of db.modelVersions.filter((mv) => mv.projectId === pid)) {
@@ -1561,6 +2650,15 @@ app.delete('/api/admin/projects/:id', requireAuth, requireAdmin, (req: AuthedReq
   db.comments = db.comments.filter((c) => c.projectId !== pid);
   db.reports = db.reports.filter((r) => r.projectId !== pid);
 
+  recordAuditEvent(db, adminActor(req), {
+    action: 'project.deleted',
+    targetType: 'project',
+    targetId: pid,
+    targetLabel: proj.name,
+    tenantId: proj.tenantId || 'ten_default',
+    severity: 'high',
+    reason: typeof req.body?.reason === 'string' && req.body.reason.trim() ? req.body.reason.trim() : 'Deleted from Admin projects table',
+  });
   logActivity(db, req.authUser!.userId, 'admin', `Admin deleted project "${proj.name}"`);
   writeDb(db);
   res.json({ success: true });
@@ -1571,6 +2669,12 @@ app.delete('/api/admin/models/:id', requireAuth, requireAdmin, (req: AuthedReque
   const model = db.modelVersions.find((m) => m.id === req.params.id);
   if (!model) return res.status(404).json({ error: 'IFC model not found.' });
 
+  const proj = db.projects.find((p) => p.id === model.projectId);
+  const tenant = (db.tenants || []).find((t) => t.id === (proj?.tenantId || 'ten_default'));
+  if (tenant?.legalHold) {
+    return res.status(400).json({ error: `Model deletion blocked: Organization "${tenant.name}" is under Legal Hold.` });
+  }
+
   safeUnlinkUploadedFile(model.safePath);
   db.modelVersions = db.modelVersions.filter((m) => m.id !== model.id);
   db.modelElements = db.modelElements.filter((e) => e.modelId !== model.id);
@@ -1578,6 +2682,15 @@ app.delete('/api/admin/models/:id', requireAuth, requireAdmin, (req: AuthedReque
   db.clashes = db.clashes.filter((c) => c.modelId !== model.id);
   db.processingJobs = db.processingJobs.filter((j) => j.modelId !== model.id);
 
+  recordAuditEvent(db, adminActor(req), {
+    action: 'model.deleted',
+    targetType: 'model',
+    targetId: model.id,
+    targetLabel: model.filename,
+    tenantId: proj?.tenantId || 'ten_default',
+    severity: 'high',
+    reason: typeof req.body?.reason === 'string' && req.body.reason.trim() ? req.body.reason.trim() : 'Removed from Admin IFC model console',
+  });
   logActivity(db, req.authUser!.userId, 'admin', `Admin removed IFC model "${model.filename}"`, model.projectId);
   writeDb(db);
   res.json({ success: true });
@@ -1663,13 +2776,33 @@ app.put('/api/admin/permissions', requireAuth, requireAdmin, (req: AuthedRequest
   nextPerms['Admin']['settings.manage'] = true;
 
   db.rolePermissions = nextPerms;
+  recordAuditEvent(db, adminActor(req), {
+    action: 'permissions.updated',
+    targetType: 'permissions',
+    targetId: 'rbac_matrix',
+    targetLabel: 'Role-Based Access Control Matrix',
+    severity: 'high',
+    reason: typeof req.body?.reason === 'string' && req.body.reason.trim() ? req.body.reason.trim() : 'Updated platform RBAC permission matrix',
+  });
   logActivity(db, req.authUser!.userId, 'admin', 'Updated role & permission matrix');
   writeDb(db);
   res.json({ rolePermissions: db.rolePermissions });
 });
 
 app.put('/api/admin/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const { defaultToleranceMm, maxUploadSizeMb, allowSelfRegistration, maintenanceBanner, logRetentionLimit } = req.body || {};
+  const {
+    defaultToleranceMm,
+    maxUploadSizeMb,
+    allowSelfRegistration,
+    maintenanceBanner,
+    logRetentionLimit,
+    requireAdminMfa,
+    sourceIfcRetentionDays,
+    derivedGeometryRetentionDays,
+    reportsRetentionDays,
+    auditLogsRetentionDays,
+    reason,
+  } = req.body || {};
   const db = readDb();
   const current = db.systemSettings || defaultSystemSettings();
 
@@ -1688,8 +2821,31 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, (req: AuthedRequest, r
   if (typeof logRetentionLimit === 'number' && Number.isFinite(logRetentionLimit)) {
     current.logRetentionLimit = Math.min(Math.max(Math.round(logRetentionLimit), 50), 1000);
   }
+  if (typeof requireAdminMfa === 'boolean') {
+    current.requireAdminMfa = requireAdminMfa;
+  }
+  if (typeof sourceIfcRetentionDays === 'number' && Number.isFinite(sourceIfcRetentionDays)) {
+    current.sourceIfcRetentionDays = Math.min(Math.max(Math.round(sourceIfcRetentionDays), 7), 3650);
+  }
+  if (typeof derivedGeometryRetentionDays === 'number' && Number.isFinite(derivedGeometryRetentionDays)) {
+    current.derivedGeometryRetentionDays = Math.min(Math.max(Math.round(derivedGeometryRetentionDays), 7), 3650);
+  }
+  if (typeof reportsRetentionDays === 'number' && Number.isFinite(reportsRetentionDays)) {
+    current.reportsRetentionDays = Math.min(Math.max(Math.round(reportsRetentionDays), 7), 3650);
+  }
+  if (typeof auditLogsRetentionDays === 'number' && Number.isFinite(auditLogsRetentionDays)) {
+    current.auditLogsRetentionDays = Math.min(Math.max(Math.round(auditLogsRetentionDays), 30), 3650);
+  }
 
   db.systemSettings = current;
+  recordAuditEvent(db, adminActor(req), {
+    action: 'settings.updated',
+    targetType: 'settings',
+    targetId: 'system_settings',
+    targetLabel: 'Platform System & Retention Settings',
+    severity: 'high',
+    reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Updated system configuration and retention policies',
+  });
   logActivity(db, req.authUser!.userId, 'admin', 'Updated platform system settings');
   writeDb(db);
   res.json({ systemSettings: db.systemSettings });
