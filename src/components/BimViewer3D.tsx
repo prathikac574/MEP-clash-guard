@@ -82,6 +82,11 @@ const CATEGORY_COLORS: Record<string, number> = {
   Unclassified: 0x94a3b8,
 };
 
+function paintEmissive(mat: THREE.MeshStandardMaterial, isClash: boolean, isSelected: boolean) {
+  mat.emissive.set(isSelected ? 0x20c8e8 : isClash ? 0x991b1b : 0x000000);
+  mat.emissiveIntensity = isSelected ? 0.45 : isClash ? 0.35 : 0;
+}
+
 export const BimViewer3D: React.FC<BimViewer3DProps> = ({
   elements,
   activeModel,
@@ -96,6 +101,8 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const sceneGroupRef = useRef<THREE.Group | null>(null);
   const meshMapRef = useRef<Map<string, THREE.Object3D[]>>(new Map());
+  const matMapRef = useRef<Map<string, THREE.MeshStandardMaterial>>(new Map());
+  const selectedIdRef = useRef<string | null>(null);
   const defaultBoundsRef = useRef<{ center: THREE.Vector3; size: number }>({
     center: new THREE.Vector3(0, 0, 0),
     size: 20,
@@ -110,6 +117,8 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
   });
   const [selectedStorey, setSelectedStorey] = useState<string>('All');
   const [selectedElement, setSelectedElement] = useState<BimElement | null>(null);
+  // Mirrors the selection so the scene effect can read it without re-running (and resetting the camera) on every click
+  selectedIdRef.current = selectedElement?.id ?? null;
 
   const storeys = Array.from(
     new Set(elements.map((e) => e.storey).filter((s) => s && s !== 'Unassigned'))
@@ -123,6 +132,9 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
     const ctrl = controlsRef.current;
     if (!cam || !ctrl) return;
     const dist = Math.max(size * 1.4, 8);
+    cam.near = Math.max(0.05, dist / 2000);
+    cam.far = Math.max(2000, dist * 40);
+    cam.updateProjectionMatrix();
     cam.position.set(center.x + dist * 0.75, center.y + dist * 0.55, center.z + dist * 0.75);
     ctrl.target.copy(center);
     ctrl.update();
@@ -172,6 +184,7 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
     scene.add(group);
     sceneGroupRef.current = group;
     meshMapRef.current.clear();
+    matMapRef.current.clear();
 
     // Filter elements by category and storey
     const visibleEls = geometricElements.filter((el) => {
@@ -187,17 +200,15 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
       const isClashElement =
         highlightedClash &&
         (el.id === highlightedClash.elementAId || el.id === highlightedClash.elementBId);
-      const isSelected = selectedElement && selectedElement.id === el.id;
-
       const mat = new THREE.MeshStandardMaterial({
         color: isClashElement ? 0xe64b5b : baseColor,
         roughness: 0.35,
         metalness: 0.18,
-        emissive: isSelected ? new THREE.Color(0x20c8e8) : isClashElement ? new THREE.Color(0x991b1b) : new THREE.Color(0x000000),
-        emissiveIntensity: isSelected ? 0.45 : isClashElement ? 0.35 : 0,
         transparent: Boolean(highlightedClash && !isClashElement),
         opacity: highlightedClash && !isClashElement ? 0.32 : 0.94,
       });
+      paintEmissive(mat, Boolean(isClashElement), selectedIdRef.current === el.id);
+      matMapRef.current.set(el.id, mat);
 
       const createdMeshes: THREE.Object3D[] = [];
 
@@ -341,16 +352,51 @@ export const BimViewer3D: React.FC<BimViewer3DProps> = ({
       renderer.setSize(w, h);
     };
     window.addEventListener('resize', handleResize);
+    const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
+    resizeObserver?.observe(container);
 
     return () => {
       cancelAnimationFrame(animId);
       window.removeEventListener('resize', handleResize);
+      resizeObserver?.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
+      // Free GPU memory: geometries and materials are recreated on every rebuild
+      scene.traverse((obj) => {
+        const m = obj as THREE.Mesh;
+        if (m.geometry) m.geometry.dispose();
+        const mats = m.material as THREE.Material | THREE.Material[] | undefined;
+        if (Array.isArray(mats)) mats.forEach((x) => x.dispose());
+        else if (mats) mats.dispose();
+      });
       renderer.dispose();
+      renderer.domElement.remove();
+      matMapRef.current.clear();
+      meshMapRef.current.clear();
+      if (cameraRef.current === camera) cameraRef.current = null;
+      if (controlsRef.current === controls) controlsRef.current = null;
     };
-  }, [elements, visibleCategories, selectedStorey, highlightedClash, selectedElement?.id]);
+    // Selection is applied by the effect below; keeping it out of these deps preserves the camera on click
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [elements, visibleCategories, selectedStorey, highlightedClash, Boolean(activeModel)]);
+
+  // Highlight the selected element without rebuilding the scene
+  useEffect(() => {
+    matMapRef.current.forEach((mat, id) => {
+      const isClash =
+        !!highlightedClash && (id === highlightedClash.elementAId || id === highlightedClash.elementBId);
+      paintEmissive(mat, isClash, id === selectedElement?.id);
+    });
+  }, [selectedElement?.id, highlightedClash]);
+
+  // Drop a selection / storey filter that no longer exists after switching model or project
+  useEffect(() => {
+    setSelectedElement((prev) => (prev && elements.some((e) => e.id === prev.id) ? prev : null));
+    setSelectedStorey((prev) =>
+      prev === 'All' || elements.some((e) => e.storey === prev) ? prev : 'All'
+    );
+  }, [elements]);
 
   const handleZoom = (factor: number) => {
     const cam = cameraRef.current;
