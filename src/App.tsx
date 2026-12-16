@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -10,11 +10,9 @@ import {
   Cell,
 } from 'recharts';
 import {
-  Box,
   ShieldAlert,
   FileText,
   FolderKanban,
-  Layers,
   CheckCircle2,
   AlertTriangle,
   UploadCloud,
@@ -24,7 +22,6 @@ import {
   Search,
   Plus,
   ChevronRight,
-  ArrowRight,
   Activity,
   Wrench,
   RefreshCw,
@@ -63,6 +60,14 @@ type AppView =
   | 'issues'
   | 'reports'
   | 'admin';
+
+function matchesQueries(haystack: string, ...queries: string[]): boolean {
+  const h = haystack.toLowerCase();
+  return queries.every((q) => {
+    const t = q.trim().toLowerCase();
+    return !t || h.includes(t);
+  });
+}
 
 export default function App() {
   // Navigation & Memory-Only Auth State
@@ -179,31 +184,151 @@ export default function App() {
   // Toast Notification
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
 
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const notify = (msg: string, type: 'success' | 'error' = 'success') => {
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 4000);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 4000);
   };
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    },
+    []
+  );
+
+  // Refs mirror the latest state so async handlers never act on stale closures
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
+  const activeProjectRef = useRef<any | null>(null);
+  const activeModelIdRef = useRef<string>('');
+  const detailsReq = useRef(0);
+  const elementsReq = useRef(0);
+  const busyRef = useRef({ upload: false, project: false, issue: false });
+
+  // Wipe every piece of per-user state (logout + expired session)
+  const resetSession = () => {
+    detailsReq.current++;
+    elementsReq.current++;
+    authTokenRef.current = null;
+    activeProjectRef.current = null;
+    activeModelIdRef.current = '';
+    busyRef.current = { upload: false, project: false, issue: false };
+    setAuthToken(null);
+    setUser(null);
+    setProjects([]);
+    setActiveProject(null);
+    setDashboardStats(null);
+    setModels([]);
+    setActiveModelId('');
+    setElements([]);
+    setClashes([]);
+    setClashRuns([]);
+    setIssues([]);
+    setReports([]);
+    setSelectedIssue(null);
+    setNewCommentText('');
+    setHighlightedClash(null);
+    setGlobalSearch('');
+    setProjectSearch('');
+    setClashSearch('');
+    setElementSearch('');
+    setSelectedFile(null);
+    setProcessingStage('idle');
+    setUploadProgress(0);
+    setProcessingError(null);
+    setProjectModalOpen(false);
+    setIssueModalOpen(false);
+    setDeleteTargetProject(null);
+    setRunningClashDetection(false);
+    setGeneratingPdf(false);
+    setShowPassword(false);
+    setAuthForm({ name: '', email: '', password: '', confirmPassword: '' });
+  };
+
+  const SESSION_EXPIRED_MSG = 'Your session has expired. Please sign in again.';
 
   // Authenticated fetch helper
   const apiFetch = async (url: string, options: RequestInit = {}) => {
+    const token = authTokenRef.current;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...((options.headers as Record<string, string>) || {}),
     };
-    if (authToken) {
-      headers['Authorization'] = `Bearer ${authToken}`;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
     const res = await fetch(url, { ...options, headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (res.status === 401 && authToken) {
-        setAuthToken(null);
-        setUser(null);
+      if (res.status === 401 && token && authTokenRef.current === token) {
+        resetSession();
         setCurrentView('login');
+        throw new Error(SESSION_EXPIRED_MSG);
       }
       throw new Error(data.error || `Request failed (${res.status})`);
     }
     return data;
+  };
+
+  // Unauthenticated JSON POST used by the auth screens (tolerates non-JSON error pages)
+  const authRequest = async (url: string, body: unknown, fallbackError: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || fallbackError);
+    return data;
+  };
+
+  // Upload with real network progress; resolves with the parsed JSON response
+  const apiUpload = (
+    url: string,
+    body: string,
+    onSendProgress: (fraction: number) => void,
+    onSendDone: () => void
+  ): Promise<any> =>
+    new Promise((resolve, reject) => {
+      const token = authTokenRef.current;
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) onSendProgress(ev.loaded / ev.total);
+      };
+      xhr.upload.onload = () => onSendDone();
+      xhr.onerror = () => reject(new Error('Network error while uploading the IFC file.'));
+      xhr.onabort = () => reject(new Error('Upload was cancelled.'));
+      xhr.onload = () => {
+        let data: any = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+          return;
+        }
+        if (xhr.status === 401 && token && authTokenRef.current === token) {
+          resetSession();
+          setCurrentView('login');
+          reject(new Error(SESSION_EXPIRED_MSG));
+          return;
+        }
+        reject(new Error(data.error || `Upload failed (${xhr.status})`));
+      };
+      xhr.send(body);
+    });
+
+  const startSession = (data: { token: string; user: any }) => {
+    authTokenRef.current = data.token;
+    setAuthToken(data.token);
+    setUser(data.user);
+    setAuthForm({ name: '', email: '', password: '', confirmPassword: '' });
   };
 
   const loadAdminStatus = async () => {
@@ -229,57 +354,99 @@ export default function App() {
     if (authToken) {
       refreshAllWorkspaceData();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authToken]);
 
-  const refreshAllWorkspaceData = async () => {
+  // Start every screen at the top and drop transient auth-form state when switching views
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    setAuthError(null);
+    setAuthForm((f) => ({ ...f, password: '', confirmPassword: '' }));
+    if (currentView !== 'forgot') {
+      setResetForm({ email: '', code: '', newPassword: '', step: 'request', issuedCode: '' });
+    }
+  }, [currentView]);
+
+  // An issue selected in one project must not linger when another project becomes active
+  useEffect(() => {
+    setSelectedIssue(null);
+    setNewCommentText('');
+  }, [activeProject?.id]);
+
+  const clearWorkspace = () => {
+    detailsReq.current++;
+    elementsReq.current++;
+    activeProjectRef.current = null;
+    activeModelIdRef.current = '';
+    setActiveProject(null);
+    setActiveModelId('');
+    setModels([]);
+    setElements([]);
+    setClashes([]);
+    setClashRuns([]);
+    setIssues([]);
+    setReports([]);
+    setHighlightedClash(null);
+  };
+
+  const refreshAllWorkspaceData = async (pref?: { projectId?: string; modelId?: string }) => {
+    const token = authTokenRef.current;
     try {
       const [projList, stats] = await Promise.all([
         apiFetch('/api/projects'),
         apiFetch('/api/dashboard/stats'),
       ]);
+      if (token !== authTokenRef.current) return; // signed out / switched user mid-flight
       setProjects(projList);
       setDashboardStats(stats);
       if (projList.length > 0) {
-        const targetId = activeProject && projList.some((p: any) => p.id === activeProject.id)
-          ? activeProject.id
-          : projList[0].id;
-        await loadProjectDetails(targetId);
+        const exists = (id?: string) => !!id && projList.some((p: any) => p.id === id);
+        const currentId = activeProjectRef.current?.id;
+        const targetId = exists(pref?.projectId)
+          ? (pref!.projectId as string)
+          : exists(currentId)
+            ? (currentId as string)
+            : projList[0].id;
+        await loadProjectDetails(targetId, pref?.modelId);
       } else {
-        setActiveProject(null);
-        setModels([]);
-        setElements([]);
-        setClashes([]);
-        setClashRuns([]);
-        setIssues([]);
-        setReports([]);
+        clearWorkspace();
       }
     } catch (e: any) {
       notify(e.message || 'Failed to sync workspace', 'error');
     }
   };
 
-  const loadProjectDetails = async (projId: string) => {
+  const loadProjectDetails = async (projId: string, preferredModelId?: string) => {
+    const reqId = ++detailsReq.current;
+    const token = authTokenRef.current;
     try {
       const data = await apiFetch(`/api/projects/${projId}`);
-      setActiveProject(data);
+      if (reqId !== detailsReq.current || token !== authTokenRef.current) return;
       const loadedModels = data.models || [];
+      const wanted =
+        preferredModelId ?? (activeProjectRef.current?.id === projId ? activeModelIdRef.current : '');
+      const modelId =
+        loadedModels.find((m: any) => m.id === wanted)?.id ||
+        loadedModels[loadedModels.length - 1]?.id ||
+        '';
+
+      const elData = await apiFetch(
+        modelId
+          ? `/api/projects/${projId}/elements?modelId=${encodeURIComponent(modelId)}`
+          : `/api/projects/${projId}/elements`
+      );
+      if (reqId !== detailsReq.current || token !== authTokenRef.current) return;
+
+      elementsReq.current++;
+      activeProjectRef.current = data;
+      activeModelIdRef.current = modelId;
+      setActiveProject(data);
       setModels(loadedModels);
       setClashes(data.clashes || []);
       setClashRuns(data.clashRuns || []);
       setIssues(data.issues || []);
       setReports(data.reports || []);
-
-      const preferredModelId =
-        loadedModels.find((m: any) => m.id === activeModelId)?.id ||
-        loadedModels[loadedModels.length - 1]?.id ||
-        '';
-      setActiveModelId(preferredModelId);
-
-      const elData = await apiFetch(
-        preferredModelId
-          ? `/api/projects/${projId}/elements?modelId=${encodeURIComponent(preferredModelId)}`
-          : `/api/projects/${projId}/elements`
-      );
+      setActiveModelId(modelId);
       setElements(elData);
     } catch (e: any) {
       notify(e.message || 'Failed to load project details', 'error');
@@ -287,12 +454,16 @@ export default function App() {
   };
 
   const handleSelectModel = async (modelId: string) => {
+    const proj = activeProjectRef.current;
+    if (!proj) return;
+    activeModelIdRef.current = modelId;
     setActiveModelId(modelId);
-    if (!activeProject) return;
+    const reqId = ++elementsReq.current;
     try {
       const elData = await apiFetch(
-        `/api/projects/${activeProject.id}/elements?modelId=${encodeURIComponent(modelId)}`
+        `/api/projects/${proj.id}/elements?modelId=${encodeURIComponent(modelId)}`
       );
+      if (reqId !== elementsReq.current || activeProjectRef.current?.id !== proj.id) return;
       setElements(elData);
     } catch (e: any) {
       notify(e.message, 'error');
@@ -302,18 +473,16 @@ export default function App() {
   // ================= AUTH HANDLERS =================
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError(null);
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: authForm.email, password: authForm.password }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Login failed');
-      setAuthToken(data.token);
-      setUser(data.user);
+      const data = await authRequest(
+        '/api/auth/login',
+        { email: authForm.email.trim(), password: authForm.password },
+        'Login failed'
+      );
+      startSession(data);
       setCurrentView(data.user?.role === 'Admin' ? 'admin' : 'dashboard');
       notify(`Welcome back, ${data.user.name}`);
     } catch (err: any) {
@@ -324,18 +493,16 @@ export default function App() {
   };
 
   const handleDemoLogin = async () => {
+    if (authLoading) return;
     setAuthError(null);
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'alex.morgan@mepclashguard.com', password: 'password123' }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Demo login failed');
-      setAuthToken(data.token);
-      setUser(data.user);
+      const data = await authRequest(
+        '/api/auth/login',
+        { email: 'alex.morgan@mepclashguard.com', password: 'password123' },
+        'Demo login failed'
+      );
+      startSession(data);
       setCurrentView('dashboard');
       notify(`Signed in as ${data.user.name}`);
     } catch (err: any) {
@@ -347,7 +514,12 @@ export default function App() {
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError(null);
+    if (!adminStatus.allowSelfRegistration) {
+      setAuthError('Self-registration is currently disabled. Please contact your administrator.');
+      return;
+    }
     if (authForm.password !== authForm.confirmPassword) {
       setAuthError('Passwords do not match.');
       return;
@@ -358,19 +530,16 @@ export default function App() {
     }
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: authForm.name,
-          email: authForm.email,
+      const data = await authRequest(
+        '/api/auth/register',
+        {
+          name: authForm.name.trim(),
+          email: authForm.email.trim(),
           password: authForm.password,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Registration failed');
-      setAuthToken(data.token);
-      setUser(data.user);
+        },
+        'Registration failed'
+      );
+      startSession(data);
       setCurrentView('dashboard');
       notify('Account created successfully');
     } catch (err: any) {
@@ -382,36 +551,36 @@ export default function App() {
 
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError(null);
     setAuthLoading(true);
     try {
       if (resetForm.step === 'request') {
-        const res = await fetch('/api/auth/forgot-password', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: resetForm.email }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to generate reset code');
-        setResetForm({
-          ...resetForm,
+        const data = await authRequest(
+          '/api/auth/forgot-password',
+          { email: resetForm.email.trim() },
+          'Failed to generate reset code'
+        );
+        setResetForm((prev) => ({
+          ...prev,
           step: 'confirm',
           issuedCode: data.prototypeResetCode || '',
-        });
-        notify(data.message);
+        }));
+        if (data.message) notify(data.message);
       } else {
-        const res = await fetch('/api/auth/reset-password', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: resetForm.email,
-            code: resetForm.code,
+        if (resetForm.newPassword.length < 8) {
+          throw new Error('Password must be at least 8 characters long.');
+        }
+        const data = await authRequest(
+          '/api/auth/reset-password',
+          {
+            email: resetForm.email.trim(),
+            code: resetForm.code.trim(),
             newPassword: resetForm.newPassword,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to reset password');
-        notify(data.message);
+          },
+          'Failed to reset password'
+        );
+        if (data.message) notify(data.message);
         setResetForm({ email: '', code: '', newPassword: '', step: 'request', issuedCode: '' });
         setCurrentView('login');
       }
@@ -424,18 +593,16 @@ export default function App() {
 
   const handleSetupAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError(null);
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/auth/setup-admin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(adminSetupForm),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Administrator setup failed');
-      setAuthToken(data.token);
-      setUser(data.user);
+      const data = await authRequest(
+        '/api/auth/setup-admin',
+        { ...adminSetupForm, email: adminSetupForm.email.trim(), name: adminSetupForm.name.trim() },
+        'Administrator setup failed'
+      );
+      startSession(data);
       setShowAdminSetup(false);
       setAdminSetupForm({ name: '', email: '', password: '', passcode: '' });
       await loadAdminStatus();
@@ -449,15 +616,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    setAuthToken(null);
-    setUser(null);
-    setProjects([]);
-    setActiveProject(null);
-    setDashboardStats(null);
-    setModels([]);
-    setElements([]);
-    setClashes([]);
-    setIssues([]);
+    resetSession();
     setCurrentView('landing');
     loadAdminStatus();
     notify('Signed out securely');
@@ -486,7 +645,7 @@ export default function App() {
       buildingType: proj.buildingType || 'Commercial',
       location: proj.location || '',
       clientName: proj.clientName || '',
-      startDate: proj.startDate || new Date().toISOString().slice(0, 10),
+      startDate: String(proj.startDate || new Date().toISOString()).slice(0, 10),
       status: proj.status || 'Active',
     });
     setProjectModalOpen(true);
@@ -494,41 +653,57 @@ export default function App() {
 
   const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyRef.current.project) return;
+    const payload = { ...projectForm, name: projectForm.name.trim() };
+    if (!payload.name) {
+      notify('Project name is required.', 'error');
+      return;
+    }
+    busyRef.current.project = true;
     try {
+      let targetId: string | undefined;
       if (editingProject) {
         await apiFetch(`/api/projects/${editingProject.id}`, {
           method: 'PUT',
-          body: JSON.stringify(projectForm),
+          body: JSON.stringify(payload),
         });
+        targetId = editingProject.id;
         notify('Project updated successfully');
       } else {
         const created = await apiFetch('/api/projects', {
           method: 'POST',
-          body: JSON.stringify(projectForm),
+          body: JSON.stringify(payload),
         });
-        setActiveProject(created);
+        targetId = created?.id;
         notify('Project created successfully');
       }
       setProjectModalOpen(false);
-      await refreshAllWorkspaceData();
+      await refreshAllWorkspaceData({ projectId: targetId });
     } catch (err: any) {
       notify(err.message, 'error');
+    } finally {
+      busyRef.current.project = false;
     }
   };
 
   const handleConfirmDeleteProject = async () => {
     if (!deleteTargetProject) return;
+    if (busyRef.current.project) return;
+    busyRef.current.project = true;
     try {
       await apiFetch(`/api/projects/${deleteTargetProject.id}`, { method: 'DELETE' });
       notify(`Project "${deleteTargetProject.name}" deleted`);
+      const deletedActive = activeProjectRef.current?.id === deleteTargetProject.id;
       setDeleteTargetProject(null);
-      if (activeProject?.id === deleteTargetProject.id) {
-        setActiveProject(null);
+      if (deletedActive) {
+        clearWorkspace();
         setCurrentView('projects');
       }
       await refreshAllWorkspaceData();
     } catch (err: any) {
       notify(err.message, 'error');
+    } finally {
+      busyRef.current.project = false;
     }
   };
 
@@ -548,8 +723,10 @@ export default function App() {
   };
 
   const handleFileChosen = (file: File | null) => {
+    if (busyRef.current.upload) return;
     setProcessingError(null);
     setProcessingStage('idle');
+    setUploadProgress(0);
     if (!file) {
       setSelectedFile(null);
       return;
@@ -577,8 +754,13 @@ export default function App() {
     });
   };
 
+  const isProcessing =
+    processingStage !== 'idle' && processingStage !== 'Completed' && processingStage !== 'Failed';
+
   const handleUploadAndProcess = async () => {
-    if (!activeProject) {
+    if (busyRef.current.upload) return;
+    const project = activeProjectRef.current;
+    if (!project) {
       notify('Please create or select a project before uploading an IFC model.', 'error');
       return;
     }
@@ -586,102 +768,119 @@ export default function App() {
       notify('Please select an .ifc or .ifczip file first.', 'error');
       return;
     }
+    const fileErr = validateSelectedFile(selectedFile);
+    if (fileErr) {
+      setProcessingError(fileErr);
+      notify(fileErr, 'error');
+      return;
+    }
 
+    busyRef.current.upload = true;
     setProcessingError(null);
+    let parseTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       setProcessingStage('Uploading');
-      setUploadProgress(20);
+      setUploadProgress(8);
       const fileBase64 = await readFileAsBase64(selectedFile);
 
-      setProcessingStage('Validating');
-      setUploadProgress(45);
-
-      setProcessingStage('Parsing IFC');
-      setUploadProgress(70);
-
-      const response = await apiFetch(`/api/projects/${activeProject.id}/upload`, {
-        method: 'POST',
-        body: JSON.stringify({
-          filename: selectedFile.name,
-          fileBase64,
-        }),
-      });
+      const response = await apiUpload(
+        `/api/projects/${project.id}/upload`,
+        JSON.stringify({ filename: selectedFile.name, fileBase64 }),
+        (fraction) => setUploadProgress(Math.round(10 + fraction * 50)),
+        () => {
+          // Request body fully sent: server now validates, then parses with web-ifc
+          setProcessingStage('Validating');
+          setUploadProgress(65);
+          parseTimer = setTimeout(() => {
+            setProcessingStage('Parsing IFC');
+            setUploadProgress(75);
+          }, 400);
+        }
+      );
+      if (parseTimer) clearTimeout(parseTimer);
 
       setProcessingStage('Extracting Elements');
       setUploadProgress(88);
-      await loadProjectDetails(activeProject.id);
-      if (response.model?.id) {
-        setActiveModelId(response.model.id);
-      }
+      await refreshAllWorkspaceData({ projectId: project.id, modelId: response.model?.id });
 
       setProcessingStage('Preparing 3D Model');
       setUploadProgress(96);
-      await refreshAllWorkspaceData();
 
       setProcessingStage('Completed');
       setUploadProgress(100);
       setSelectedFile(null);
-      notify(`Parsed ${response.summary.totalElements} elements from ${response.model.filename}`);
+      notify(
+        `Parsed ${response.summary?.totalElements ?? 0} elements from ${response.model?.filename ?? selectedFile.name}`
+      );
     } catch (err: any) {
+      if (parseTimer) clearTimeout(parseTimer);
       setProcessingStage('Failed');
       setUploadProgress(0);
       setProcessingError(err.message || 'IFC parsing failed.');
       notify(err.message || 'IFC processing failed', 'error');
+    } finally {
+      busyRef.current.upload = false;
     }
   };
 
   const handleLoadSampleIfc = async () => {
-    if (!activeProject) {
+    if (busyRef.current.upload) return;
+    const project = activeProjectRef.current;
+    if (!project) {
       notify('Please create or select a project first.', 'error');
       return;
     }
+    busyRef.current.upload = true;
     setProcessingError(null);
     try {
       setProcessingStage('Validating');
       setUploadProgress(35);
       setProcessingStage('Parsing IFC');
       setUploadProgress(65);
-      const response = await apiFetch(`/api/projects/${activeProject.id}/load-sample`, {
+      const response = await apiFetch(`/api/projects/${project.id}/load-sample`, {
         method: 'POST',
       });
       setProcessingStage('Extracting Elements');
       setUploadProgress(90);
-      await loadProjectDetails(activeProject.id);
-      if (response.model?.id) {
-        setActiveModelId(response.model.id);
-      }
-      await refreshAllWorkspaceData();
+      await refreshAllWorkspaceData({ projectId: project.id, modelId: response.model?.id });
       setProcessingStage('Completed');
       setUploadProgress(100);
-      notify(`Loaded Sample IFC Demo (${response.summary.totalElements} elements parsed via web-ifc)`);
+      notify(`Loaded Sample IFC Demo (${response.summary?.totalElements ?? 0} elements parsed via web-ifc)`);
     } catch (err: any) {
       setProcessingStage('Failed');
+      setUploadProgress(0);
       setProcessingError(err.message);
       notify(err.message, 'error');
+    } finally {
+      busyRef.current.upload = false;
     }
   };
 
   // ================= CLASH DETECTION =================
   const runClashDetection = async () => {
-    const targetModelId = activeModelId || models[models.length - 1]?.id;
-    if (!targetModelId) {
+    if (runningClashDetection) return;
+    const project = activeProjectRef.current;
+    const targetModelId = activeModelIdRef.current || models[models.length - 1]?.id;
+    if (!project || !targetModelId) {
       notify('Please upload or load an IFC model before running clash detection.', 'error');
       setCurrentView('upload');
       return;
     }
+    const tolMm = Math.min(500, Math.max(0, Number.isFinite(toleranceMm) ? toleranceMm : 0));
     setRunningClashDetection(true);
     try {
       const data = await apiFetch(`/api/models/${targetModelId}/detect-clashes`, {
         method: 'POST',
-        body: JSON.stringify({ toleranceMeters: toleranceMm / 1000 }),
+        body: JSON.stringify({ toleranceMeters: tolMm / 1000 }),
       });
-      await loadProjectDetails(activeProject.id);
-      await refreshAllWorkspaceData();
+      setHighlightedClash(null);
+      await refreshAllWorkspaceData({ projectId: project.id, modelId: targetModelId });
       setCurrentView('clashes');
+      const pairs = data.run?.pairsEvaluated ?? 0;
       notify(
         data.count === 0
-          ? `Clash detection finished (${data.run.pairsEvaluated} pairs evaluated): 0 potential clash candidates detected.`
-          : `Detected ${data.count} potential clash candidates across ${data.run.pairsEvaluated} MEP pairs.`
+          ? `Clash detection finished (${pairs} pairs evaluated): 0 potential clash candidates detected.`
+          : `Detected ${data.count} potential clash candidates across ${pairs} MEP pairs.`
       );
     } catch (err: any) {
       notify(err.message, 'error');
@@ -691,12 +890,14 @@ export default function App() {
   };
 
   const handleUpdateClashStatus = async (clashId: string, status: string) => {
+    const project = activeProjectRef.current;
+    if (!project) return;
     try {
       await apiFetch(`/api/clashes/${clashId}`, {
         method: 'PUT',
         body: JSON.stringify({ status }),
       });
-      await loadProjectDetails(activeProject.id);
+      await loadProjectDetails(project.id);
       notify(`Clash ${clashId} marked ${status}`);
     } catch (err: any) {
       notify(err.message, 'error');
@@ -710,7 +911,7 @@ export default function App() {
         clashId: clash.id,
         title: `Resolve ${clash.pairType}: ${clash.elementAName} vs ${clash.elementBName}`,
         description: `Potential bounding-box overlap (${clash.severity}) detected at ${clash.location}. Overlap volume: ${clash.overlapVolume} m³.`,
-        assignee: 'David Vance (MEP Lead)',
+        assignee: user?.name || '',
         priority: clash.severity || 'High',
         dueDate: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
       });
@@ -729,35 +930,43 @@ export default function App() {
 
   const handleCreateIssue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeProject) return;
+    const project = activeProjectRef.current;
+    if (!project || busyRef.current.issue) return;
+    const title = issueForm.title.trim();
+    if (!title) {
+      notify('Issue title is required.', 'error');
+      return;
+    }
+    busyRef.current.issue = true;
     try {
       await apiFetch('/api/issues', {
         method: 'POST',
         body: JSON.stringify({
-          projectId: activeProject.id,
+          projectId: project.id,
           ...issueForm,
+          title,
         }),
       });
       setIssueModalOpen(false);
-      await loadProjectDetails(activeProject.id);
-      await refreshAllWorkspaceData();
+      await refreshAllWorkspaceData({ projectId: project.id });
       notify('Coordination issue created');
     } catch (err: any) {
       notify(err.message, 'error');
+    } finally {
+      busyRef.current.issue = false;
     }
   };
 
   const handleUpdateIssue = async (issueId: string, updates: { status?: string; assignee?: string; priority?: string }) => {
+    const project = activeProjectRef.current;
+    if (!project) return;
     try {
       const updated = await apiFetch(`/api/issues/${issueId}`, {
         method: 'PUT',
         body: JSON.stringify(updates),
       });
-      if (selectedIssue?.id === issueId) {
-        setSelectedIssue(updated);
-      }
-      await loadProjectDetails(activeProject.id);
-      await refreshAllWorkspaceData();
+      setSelectedIssue((prev: any) => (prev?.id === issueId ? updated : prev));
+      await refreshAllWorkspaceData({ projectId: project.id });
       notify('Issue updated');
     } catch (err: any) {
       notify(err.message, 'error');
@@ -766,17 +975,21 @@ export default function App() {
 
   const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedIssue || !newCommentText.trim()) return;
+    const project = activeProjectRef.current;
+    if (!project || !selectedIssue || !newCommentText.trim()) return;
+    const issueId = selectedIssue.id;
     try {
-      await apiFetch(`/api/issues/${selectedIssue.id}/comments`, {
+      await apiFetch(`/api/issues/${issueId}/comments`, {
         method: 'POST',
-        body: JSON.stringify({ text: newCommentText }),
+        body: JSON.stringify({ text: newCommentText.trim() }),
       });
       setNewCommentText('');
-      const refreshed = await apiFetch(`/api/projects/${activeProject.id}`);
-      const updatedIss = refreshed.issues.find((i: any) => i.id === selectedIssue.id);
-      if (updatedIss) setSelectedIssue(updatedIss);
-      setIssues(refreshed.issues || []);
+      const refreshed = await apiFetch(`/api/projects/${project.id}`);
+      if (activeProjectRef.current?.id !== project.id) return;
+      const refreshedIssues = refreshed.issues || [];
+      const updatedIss = refreshedIssues.find((i: any) => i.id === issueId);
+      if (updatedIss) setSelectedIssue((prev: any) => (prev?.id === issueId ? updatedIss : prev));
+      setIssues(refreshedIssues);
       notify('Comment added');
     } catch (err: any) {
       notify(err.message, 'error');
@@ -785,22 +998,27 @@ export default function App() {
 
   // ================= PDF REPORT GENERATION (pdf-lib) =================
   const handleDownloadPdfReport = async () => {
-    if (!activeProject) {
+    const project = activeProjectRef.current;
+    if (!project) {
       notify('Select a project first to generate a report.', 'error');
       return;
     }
+    if (generatingPdf) return;
     setGeneratingPdf(true);
+    let filename = '';
+    let currentModel: any = null;
     try {
-      const currentModel = models.find((m) => m.id === activeModelId) || models[models.length - 1] || null;
-      const { bytes, filename } = await generateClashGuardPdf({
-        project: activeProject,
+      currentModel = models.find((m) => m.id === activeModelId) || models[models.length - 1] || null;
+      const result = await generateClashGuardPdf({
+        project,
         model: currentModel,
         clashes,
         issues,
         generatedBy: user?.name || 'BIM Engineer',
       });
+      filename = result.filename;
 
-      const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
+      const blob = new Blob([new Uint8Array(result.bytes)], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -808,23 +1026,29 @@ export default function App() {
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      // Revoking immediately can cancel the download in Safari/Firefox
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (err: any) {
+      notify(err.message || 'Failed to generate PDF report', 'error');
+      setGeneratingPdf(false);
+      return;
+    }
 
-      // Persist report audit record in backend
+    // Persist the report audit record; the file has already been downloaded at this point
+    try {
       await apiFetch('/api/reports', {
         method: 'POST',
         body: JSON.stringify({
-          projectId: activeProject.id,
+          projectId: project.id,
           filename,
           totalClashes: clashes.length,
           totalElements: currentModel?.elementCount || elements.length,
         }),
       });
-      await loadProjectDetails(activeProject.id);
-      await refreshAllWorkspaceData();
+      await refreshAllWorkspaceData({ projectId: project.id });
       notify(`Downloaded ${filename}`);
     } catch (err: any) {
-      notify(err.message || 'Failed to generate PDF report', 'error');
+      notify(`Downloaded ${filename}, but it could not be added to the report log: ${err.message}`, 'error');
     } finally {
       setGeneratingPdf(false);
     }
@@ -834,22 +1058,22 @@ export default function App() {
   const filteredProjects = useMemo(() => {
     return projects.filter((p) => {
       if (projectStatusFilter !== 'All' && p.status !== projectStatusFilter) return false;
-      const q = (projectSearch || globalSearch).trim().toLowerCase();
-      if (q && !`${p.name} ${p.location} ${p.clientName} ${p.buildingType}`.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
+      return matchesQueries(
+        [p.name, p.location, p.clientName, p.buildingType].filter(Boolean).join(' '),
+        projectSearch,
+        globalSearch
+      );
     });
   }, [projects, projectStatusFilter, projectSearch, globalSearch]);
 
   const filteredElements = useMemo(() => {
     return elements.filter((el) => {
       if (elementCatFilter !== 'All' && el.category !== elementCatFilter) return false;
-      const q = (elementSearch || globalSearch).trim().toLowerCase();
-      if (q && !`${el.name} ${el.globalId} ${el.entityType} ${el.storey}`.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
+      return matchesQueries(
+        [el.name, el.globalId, el.entityType, el.storey].filter(Boolean).join(' '),
+        elementSearch,
+        globalSearch
+      );
     });
   }, [elements, elementCatFilter, elementSearch, globalSearch]);
 
@@ -866,29 +1090,29 @@ export default function App() {
         ) {
           return false;
         }
-        const q = (clashSearch || globalSearch).trim().toLowerCase();
-        if (q && !`${c.id} ${c.elementAName} ${c.elementBName} ${c.location} ${c.pairType}`.toLowerCase().includes(q)) {
-          return false;
-        }
-        return true;
+        return matchesQueries(
+          [c.id, c.elementAName, c.elementBName, c.location, c.pairType].filter(Boolean).join(' '),
+          clashSearch,
+          globalSearch
+        );
       })
       .sort((a, b) => {
         if (clashSortBy === 'severity') {
           return (severityOrder[a.severity] ?? 9) - (severityOrder[b.severity] ?? 9);
         }
         if (clashSortBy === 'date') {
-          return new Date(b.detectionDate).getTime() - new Date(a.detectionDate).getTime();
+          const tb = new Date(b.detectionDate).getTime() || 0;
+          const ta = new Date(a.detectionDate).getTime() || 0;
+          return tb - ta;
         }
-        return a.id.localeCompare(b.id);
+        return String(a.id).localeCompare(String(b.id), undefined, { numeric: true });
       });
   }, [clashes, clashFilterSeverity, clashFilterCategory, clashFilterStatus, clashSearch, globalSearch, clashSortBy]);
 
   const filteredIssues = useMemo(() => {
     return issues.filter((iss) => {
       if (issueStatusFilter !== 'All' && iss.status !== issueStatusFilter) return false;
-      const q = globalSearch.trim().toLowerCase();
-      if (q && !`${iss.id} ${iss.title} ${iss.assignee}`.toLowerCase().includes(q)) return false;
-      return true;
+      return matchesQueries([iss.id, iss.title, iss.assignee].filter(Boolean).join(' '), globalSearch);
     });
   }, [issues, issueStatusFilter, globalSearch]);
 
@@ -1139,7 +1363,7 @@ export default function App() {
                     />
                   </div>
                   <button
-                    onClick={refreshAllWorkspaceData}
+                    onClick={() => refreshAllWorkspaceData()}
                     className="glass-subcard p-2 rounded-xl hover:bg-white/80 text-[#0a0908] transition cursor-pointer"
                     title="Sync data"
                   >
@@ -1342,8 +1566,8 @@ export default function App() {
                                     </p>
                                   </div>
                                   <button
-                                    onClick={() => {
-                                      loadProjectDetails(p.id);
+                                    onClick={async () => {
+                                      await loadProjectDetails(p.id);
                                       setCurrentView('project_detail');
                                     }}
                                     className="px-4 py-2 bg-[#0a0908]/90 hover:bg-black text-white text-xs font-semibold rounded-full transition cursor-pointer"
@@ -1470,8 +1694,8 @@ export default function App() {
 
                             <div className="mt-5 pt-4 border-t border-black/10 flex items-center justify-between">
                               <button
-                                onClick={() => {
-                                  loadProjectDetails(p.id);
+                                onClick={async () => {
+                                  await loadProjectDetails(p.id);
                                   setCurrentView('project_detail');
                                 }}
                                 className="text-xs font-semibold text-[#0a0908] hover:underline flex items-center gap-1 cursor-pointer"
@@ -1679,7 +1903,10 @@ export default function App() {
                                 accept=".ifc,.ifczip"
                                 className="hidden"
                                 id="ifc-file-input"
-                                onChange={(e) => handleFileChosen(e.target.files?.[0] || null)}
+                                onChange={(e) => {
+                                  handleFileChosen(e.target.files?.[0] || null);
+                                  e.target.value = '';
+                                }}
                               />
                               <label htmlFor="ifc-file-input" className="cursor-pointer block space-y-2">
                                 <p className="text-sm font-semibold text-[#0a0908]">
@@ -1704,14 +1931,15 @@ export default function App() {
                             <div className="flex flex-wrap gap-3">
                               <button
                                 onClick={handleUploadAndProcess}
-                                disabled={!selectedFile || (processingStage !== 'idle' && processingStage !== 'Completed' && processingStage !== 'Failed')}
+                                disabled={!selectedFile || isProcessing}
                                 className="flex-1 py-3 bg-[#0a0908]/90 hover:bg-black disabled:opacity-50 text-white rounded-full text-xs font-semibold transition shadow-md cursor-pointer"
                               >
                                 Upload &amp; Parse with web-ifc
                               </button>
                               <button
                                 onClick={handleLoadSampleIfc}
-                                className="glass-subcard px-4 py-3 hover:bg-white/80 text-[#0a0908] rounded-full text-xs font-semibold transition cursor-pointer"
+                                disabled={isProcessing}
+                                className="glass-subcard px-4 py-3 hover:bg-white/80 disabled:opacity-50 text-[#0a0908] rounded-full text-xs font-semibold transition cursor-pointer"
                               >
                                 Load Sample Demo IFC
                               </button>
@@ -1974,7 +2202,7 @@ export default function App() {
                             min={0}
                             max={500}
                             value={toleranceMm}
-                            onChange={(e) => setToleranceMm(Number(e.target.value) || 0)}
+                            onChange={(e) => setToleranceMm(Math.min(500, Math.max(0, Number(e.target.value) || 0)))}
                             className="glass-input text-xs rounded-xl px-3 py-2 w-24 outline-none"
                           />
                         </div>
@@ -2203,6 +2431,7 @@ export default function App() {
                                     Assignee
                                   </label>
                                   <input
+                                    key={`${selectedIssue.id}-${selectedIssue.assignee}`}
                                     type="text"
                                     defaultValue={selectedIssue.assignee}
                                     onBlur={(e) => {
