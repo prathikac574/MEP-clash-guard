@@ -18,7 +18,8 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.use(express.json({ limit: '60mb' }));
 
-const PORT = 3000;
+// Hosting platforms (Render, Railway, ...) tell the app which port to use through PORT
+const PORT = Number(process.env.PORT) || 3000;
 const DB_FILE = path.resolve(__dirname, 'database.json');
 const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
 
