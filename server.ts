@@ -26,8 +26,60 @@ if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
-// Signing secret from environment or ephemeral runtime secret
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Signing secret: SESSION_SECRET from the environment, otherwise a secret persisted next to the server so
+// tokens (including freshly registered users) survive restarts instead of silently becoming invalid.
+function loadSessionSecret(): string {
+  const fromEnv = (process.env.SESSION_SECRET || '').trim();
+  if (fromEnv.length >= 16) return fromEnv;
+  const secretFile = path.resolve(__dirname, '.session-secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const saved = fs.readFileSync(secretFile, 'utf-8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    console.warn('[auth] Could not persist a session secret; sessions will reset when the server restarts. Set SESSION_SECRET.');
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+const SESSION_SECRET = loadSessionSecret();
+
+// Basic per-IP throttle for credential endpoints (30 attempts / 15 minutes)
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 30;
+const authHits = new Map<string, { count: number; resetAt: number }>();
+app.use(
+  [
+    '/api/auth/login',
+    '/api/auth/register',
+    '/api/auth/forgot-password',
+    '/api/auth/reset-password',
+    '/api/auth/setup-admin',
+  ],
+  (req: Request, res: Response, next: NextFunction) => {
+    if (req.method !== 'POST') return next();
+    const now = Date.now();
+    if (authHits.size > 5000) {
+      for (const [k, v] of authHits) if (v.resetAt <= now) authHits.delete(k);
+    }
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const entry = authHits.get(key);
+    if (!entry || entry.resetAt <= now) {
+      authHits.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+      return next();
+    }
+    entry.count++;
+    if (entry.count > AUTH_MAX_ATTEMPTS) {
+      res.setHeader('Retry-After', String(Math.ceil((entry.resetAt - now) / 1000)));
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
+      return;
+    }
+    next();
+  }
+);
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -428,10 +480,29 @@ function buildInitialData(): DatabaseSchema {
   };
 }
 
+// Write to a temp file then rename, so a crash mid-write can never leave a truncated database.json
+function writeDbFileAtomic(data: unknown): void {
+  const tmp = `${DB_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, DB_FILE);
+}
+
+// Keep a copy of the current database before it is ever re-initialised (previously registered users were lost silently)
+function backupDbFile(reason: string): void {
+  try {
+    if (!fs.existsSync(DB_FILE)) return;
+    const dest = path.resolve(__dirname, `database.backup-${Date.now()}.json`);
+    fs.copyFileSync(DB_FILE, dest);
+    console.error(`[db] ${reason}. Previous data saved to ${path.basename(dest)} before re-initialising.`);
+  } catch (e) {
+    console.error('[db] Could not back up database before re-initialising:', e);
+  }
+}
+
 function readDb(): DatabaseSchema {
   if (!fs.existsSync(DB_FILE)) {
     const fresh = buildInitialData();
-    fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
+    writeDbFileAtomic(fresh);
     return fresh;
   }
   try {
@@ -439,8 +510,9 @@ function readDb(): DatabaseSchema {
     const parsed = JSON.parse(raw);
     // Upgrade legacy database schema if missing core relational collections or hashed passwords
     if (!Array.isArray(parsed.modelVersions) || !Array.isArray(parsed.activityLogs) || (parsed.users?.[0] && !parsed.users[0].passwordHash)) {
+      backupDbFile('database.json uses a legacy/unknown schema');
       const fresh = buildInitialData();
-      fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
+      writeDbFileAtomic(fresh);
       return fresh;
     }
     const db = parsed as DatabaseSchema;
@@ -534,18 +606,19 @@ function readDb(): DatabaseSchema {
       }
     }
     if (mutated) {
-      fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+      writeDbFileAtomic(db);
     }
     return db;
-  } catch {
+  } catch (err) {
+    backupDbFile(`database.json could not be read (${(err as Error)?.message || 'unknown error'})`);
     const fresh = buildInitialData();
-    fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
+    writeDbFileAtomic(fresh);
     return fresh;
   }
 }
 
 function writeDb(data: DatabaseSchema): void {
-  fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+  writeDbFileAtomic(data);
 }
 
 function createCorrelationId(): string {
@@ -887,7 +960,18 @@ app.post('/api/auth/register', (req, res) => {
     return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
   }
 
+  if (cleanEmail.length > 254 || cleanPassword.length > 128) {
+    return res.status(400).json({ error: 'Email must be under 254 characters and password under 128 characters.' });
+  }
+
   if (db.users.find((u) => u.email.toLowerCase() === cleanEmail)) {
+    return res.status(400).json({ error: 'An account with this email is already registered.' });
+  }
+
+  // The server-configured admin email must never be claimable through public sign-up:
+  // ensureEnvAdminProvisioned() promotes any existing account with that email to Admin.
+  const reservedAdminEmail = normalizeEnvVal(process.env.ADMIN_EMAIL).toLowerCase();
+  if (reservedAdminEmail && cleanEmail === reservedAdminEmail) {
     return res.status(400).json({ error: 'An account with this email is already registered.' });
   }
 
@@ -2849,6 +2933,24 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, (req: AuthedRequest, r
   logActivity(db, req.authUser!.userId, 'admin', 'Updated platform system settings');
   writeDb(db);
   res.json({ systemSettings: db.systemSettings });
+});
+
+// Unknown API routes must answer in JSON, not fall through to the SPA index.html
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API route not found.' });
+});
+
+// Consistent JSON errors (oversized upload, malformed JSON, unexpected exceptions)
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'The request is too large for the server limit.' });
+  }
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Malformed request body.' });
+  }
+  console.error('[server] Unhandled error:', err);
+  res.status(500).json({ error: 'Internal server error.' });
 });
 
 // Vite middleware for development / static serving in production
