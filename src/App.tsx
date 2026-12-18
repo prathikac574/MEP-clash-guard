@@ -273,13 +273,20 @@ export default function App() {
 
   // Unauthenticated JSON POST used by the auth screens (tolerates non-JSON error pages)
   const authRequest = async (url: string, body: unknown, fallbackError: string) => {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw new Error('Cannot reach the server. Make sure it is running (npm run dev) and reload the page.');
+    }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || fallbackError);
+    if (!res.ok) {
+      throw new Error(data.error || `${fallbackError} (server responded HTTP ${res.status} without details)`);
+    }
     return data;
   };
 
