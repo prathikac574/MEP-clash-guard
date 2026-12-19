@@ -1,6 +1,6 @@
 {
-  "name": "MEP ClashGuard",
-  "description": "Advanced BIM Clash Detection & Coordination Platform",
+  "name": "Aeriod",
+  "description": "Installable BIM Clash Detection & Coordination Platform powered by a C11 and JSON backend.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

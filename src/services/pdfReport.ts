@@ -77,7 +77,7 @@ export async function generateClashGuardPdf(input: PdfReportInput): Promise<{ by
       thickness: 0.75,
       color: borderGray,
     });
-    p.drawText('MEP ClashGuard — Precision Coordination. Smarter Construction.', {
+    p.drawText('Aeriod — Precision Coordination. Smarter Construction.', {
       x: margin,
       y: 26,
       size: 8,
@@ -116,7 +116,7 @@ export async function generateClashGuardPdf(input: PdfReportInput): Promise<{ by
     color: cyan,
   });
 
-  page.drawText('MEP ClashGuard', {
+  page.drawText('Aeriod', {
     x: margin,
     y: pageHeight - 42,
     size: 20,
@@ -355,6 +355,6 @@ export async function generateClashGuardPdf(input: PdfReportInput): Promise<{ by
 
   const bytes = await pdfDoc.save();
   const safeProjName = input.project.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const filename = `MEP_ClashGuard_Report_${safeProjName}.pdf`;
+  const filename = `Aeriod_Report_${safeProjName}.pdf`;
   return { bytes, filename };
 }

@@ -1,17 +1,6 @@
 {
   "users": [
     {
-      "id": "usr_demo_1",
-      "name": "Alex Morgan",
-      "email": "alex.morgan@mepclashguard.com",
-      "passwordHash": "64e74de87431f20bf8943ee0c7449dd1:c120877f1e7e202205b8f6ca4d774da1991f244e5f36e7011b2e794e3a3723769716b7f5292c10b97da34d8cb5c6411d0841469df4f1bed81d6e7f4abe71b1de",
-      "role": "BIM Coordinator",
-      "createdAt": "2026-12-06T06:13:15.033Z",
-      "status": "Active",
-      "tenantId": "ten_default",
-      "mfaEnabled": false
-    },
-    {
       "id": "usr_adm_1796547417708_5ae0ad",
       "name": "System Administrator",
       "email": "admin1415@gmail.com",

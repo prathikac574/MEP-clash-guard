@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aeriod.local/schemas/clash-engine-v1.json",
+  "title": "Aeriod C+JSON Backend Schema",
+  "description": "Input and output JSON contract between the Aeriod REST API and the native C11 clash detection engine.",
+  "type": "object",
+  "properties": {
+    "app": { "type": "string", "const": "Aeriod" },
+    "backend": { "type": "string", "const": "C11 + JSON" },
+    "input": {
+      "type": "object",
+      "required": ["projectId", "modelId", "ownerId", "clashRunId", "toleranceMeters", "elements"],
+      "properties": {
+        "projectId": { "type": "string" },
+        "modelId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "clashRunId": { "type": "string" },
+        "toleranceMeters": { "type": "number", "minimum": 0, "maximum": 10 },
+        "elements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "globalId", "name", "category", "hasGeometry", "bbox"],
+            "properties": {
+              "id": { "type": "string" },
+              "globalId": { "type": "string" },
+              "name": { "type": "string" },
+              "category": { "enum": ["Mechanical", "Electrical", "Plumbing", "Structural", "Other"] },
+              "storey": { "type": "string" },
+              "hasGeometry": { "type": "boolean" },
+              "bbox": {
+                "type": ["object", "null"],
+                "required": ["minX", "minY", "minZ", "maxX", "maxY", "maxZ"],
+                "properties": {
+                  "minX": { "type": "number" },
+                  "minY": { "type": "number" },
+                  "minZ": { "type": "number" },
+                  "maxX": { "type": "number" },
+                  "maxY": { "type": "number" },
+                  "maxZ": { "type": "number" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

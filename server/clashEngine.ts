@@ -1,4 +1,14 @@
+import { spawn } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import type { BoundingBox3D, MepCategory, ParsedIfcElement } from './ifcService.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const C_ENGINE_BINARY = path.resolve(__dirname, '../backend/c/clash_engine');
+const C_ENGINE_SOURCE = path.resolve(__dirname, '../backend/c/clash_engine.c');
+const C_ENGINE_SCHEMA = path.resolve(__dirname, '../backend/c/schema.json');
 
 export type ClashSeverity = 'Critical' | 'High' | 'Medium' | 'Low';
 
@@ -28,11 +38,30 @@ export interface DetectedClashCandidate {
   detectionDate: string;
 }
 
+export interface ClashDetectionResult {
+  clashes: DetectedClashCandidate[];
+  eligibleElementsCount: number;
+  pairsEvaluated: number;
+  engine: 'aeriod-c' | 'typescript-fallback';
+}
+
+export function getClashEngineStatus() {
+  const binaryAvailable = fs.existsSync(C_ENGINE_BINARY);
+  const sourceAvailable = fs.existsSync(C_ENGINE_SOURCE);
+  const schemaAvailable = fs.existsSync(C_ENGINE_SCHEMA);
+  return {
+    activeEngine: binaryAvailable ? 'Native C11 (GCC) + JSON' : 'TypeScript Fallback + JSON',
+    engineId: binaryAvailable ? 'aeriod-c' : 'typescript-fallback',
+    binaryReady: binaryAvailable,
+    sourceAvailable,
+    schemaAvailable,
+    dataFormat: 'JSON',
+  };
+}
+
 const MEP_CATEGORIES: Set<MepCategory> = new Set(['Mechanical', 'Electrical', 'Plumbing']);
 
 function isEligiblePair(catA: MepCategory, catB: MepCategory): boolean {
-  // Supports Mechanical vs Mechanical, Mechanical vs Electrical, Mechanical vs Plumbing,
-  // Electrical vs Electrical, Electrical vs Plumbing, Plumbing vs Plumbing.
   return MEP_CATEGORIES.has(catA) && MEP_CATEGORIES.has(catB);
 }
 
@@ -62,17 +91,12 @@ export function detectBoundingBoxClashes(params: {
   ownerId: string;
   clashRunId: string;
   toleranceMeters?: number;
-}): {
-  clashes: DetectedClashCandidate[];
-  eligibleElementsCount: number;
-  pairsEvaluated: number;
-} {
+}): ClashDetectionResult {
   const { elements, projectId, modelId, ownerId, clashRunId, toleranceMeters = 0.001 } = params;
 
-  // Filter strictly to MEP elements that have extracted geometric bounding boxes
   const eligible = elements
     .filter((el) => el.hasGeometry && el.bbox !== null && MEP_CATEGORIES.has(el.category))
-    .sort((a, b) => a.bbox!.minX - b.bbox!.minX); // Sweep-and-prune on X axis
+    .sort((a, b) => a.bbox!.minX - b.bbox!.minX);
 
   const clashes: DetectedClashCandidate[] = [];
   let pairsEvaluated = 0;
@@ -86,7 +110,6 @@ export function detectBoundingBoxClashes(params: {
       const b = eligible[j];
       const boxB = b.bbox!;
 
-      // Sweep-and-prune early exit along sorted X axis
       if (boxB.minX >= boxA.maxX - toleranceMeters) {
         break;
       }
@@ -164,5 +187,122 @@ export function detectBoundingBoxClashes(params: {
     clashes,
     eligibleElementsCount: eligible.length,
     pairsEvaluated,
+    engine: 'typescript-fallback',
   };
+}
+
+/**
+ * Invokes the compiled C11 clash engine safely via stdin/stdout JSON (no shell).
+ * Falls back transparently to the TypeScript sweep-and-prune implementation if
+ * the native binary is missing or fails to execute.
+ */
+export async function detectBoundingBoxClashesAsync(params: {
+  elements: ParsedIfcElement[];
+  projectId: string;
+  modelId: string;
+  ownerId: string;
+  clashRunId: string;
+  toleranceMeters?: number;
+}): Promise<ClashDetectionResult> {
+  if (!fs.existsSync(C_ENGINE_BINARY)) {
+    return detectBoundingBoxClashes(params);
+  }
+
+  const payload = JSON.stringify({
+    projectId: params.projectId,
+    modelId: params.modelId,
+    ownerId: params.ownerId,
+    clashRunId: params.clashRunId,
+    toleranceMeters: params.toleranceMeters ?? 0.001,
+    elements: params.elements.map((e) => ({
+      id: e.id,
+      globalId: e.globalId,
+      name: e.name,
+      category: e.category,
+      storey: e.storey || 'Unassigned',
+      hasGeometry: Boolean(e.hasGeometry),
+      bbox: e.bbox,
+    })),
+  });
+
+  try {
+    const rawStdout = await new Promise<string>((resolve, reject) => {
+      const child = spawn(C_ENGINE_BINARY, [], { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+      const maxBytes = 16 * 1024 * 1024;
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.kill('SIGKILL');
+          reject(new Error('Native C clash engine timed out.'));
+        }
+      }, 15000);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (stdout.length + chunk.length > maxBytes) {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            child.kill('SIGKILL');
+            reject(new Error('Native C clash engine output exceeded limit.'));
+          }
+          return;
+        }
+        stdout += chunk.toString('utf-8');
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        if (stderr.length < 2048) {
+          stderr += chunk.toString('utf-8');
+        }
+      });
+
+      child.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code === 0) {
+          resolve(stdout);
+        } else {
+          reject(new Error(stderr || `C engine exited with code ${code}`));
+        }
+      });
+
+      child.stdin.on('error', () => {
+        // Ignore broken pipe if child exits early
+      });
+      child.stdin.end(payload, 'utf-8');
+    });
+
+    const parsed = JSON.parse(rawStdout) as {
+      engine?: string;
+      eligibleElementsCount?: number;
+      pairsEvaluated?: number;
+      clashes?: DetectedClashCandidate[];
+    };
+
+    if (Array.isArray(parsed.clashes) && typeof parsed.eligibleElementsCount === 'number') {
+      return {
+        clashes: parsed.clashes,
+        eligibleElementsCount: parsed.eligibleElementsCount,
+        pairsEvaluated: Number(parsed.pairsEvaluated || 0),
+        engine: 'aeriod-c',
+      };
+    }
+  } catch {
+    // Graceful fallback keeps clash detection reliable across platforms
+  }
+
+  return detectBoundingBoxClashes(params);
 }

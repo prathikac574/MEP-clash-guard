@@ -556,14 +556,14 @@ export function generateSampleIfcContent(): string {
   return `ISO-10303-21;
 HEADER;
 FILE_DESCRIPTION(('ViewDefinition [CoordinationView_V2.0]'),'2;1');
-FILE_NAME('MEP_ClashGuard_Sample_Coordination.ifc','2026-01-15T10:00:00',('MEP ClashGuard Sample'),('BIM Demo'),'IfcOpenShell','MEP ClashGuard','');
+FILE_NAME('Aeriod_Sample_Coordination.ifc','2026-01-15T10:00:00',('Aeriod Sample'),('BIM Demo'),'IfcOpenShell','Aeriod','');
 FILE_SCHEMA(('IFC4'));
 ENDSEC;
 DATA;
-#1=IFCPERSON($,$,'Demo Engineer',$,$,$,$,$);
-#2=IFCORGANIZATION($,'MEP ClashGuard Demo',$,$,$);
+#1=IFCPERSON($,$,'Coordinator',$,$,$,$,$);
+#2=IFCORGANIZATION($,'Aeriod',$,$,$);
 #3=IFCPERSONANDORGANIZATION(#1,#2,$);
-#4=IFCAPPLICATION(#2,'1.0','MEP ClashGuard','CG');
+#4=IFCAPPLICATION(#2,'1.0','Aeriod','AC');
 #5=IFCOWNERHISTORY(#3,#4,$,.NOCHANGE.,$,#3,#4,1736935200);
 #6=IFCDIRECTION((1.,0.,0.));
 #7=IFCDIRECTION((0.,1.,0.));

@@ -1,0 +1,36 @@
+{
+  "projectId": "proj_sample",
+  "modelId": "mdl_sample",
+  "ownerId": "usr_sample",
+  "clashRunId": "run_sample_1",
+  "toleranceMeters": 0.001,
+  "elements": [
+    {
+      "id": "el_1",
+      "globalId": "0A1B2C3D4E5F",
+      "name": "Supply Air Duct Main",
+      "category": "Mechanical",
+      "storey": "Level 02",
+      "hasGeometry": true,
+      "bbox": { "minX": 0.0, "minY": 0.0, "minZ": 3.0, "maxX": 4.0, "maxY": 0.8, "maxZ": 3.5 }
+    },
+    {
+      "id": "el_2",
+      "globalId": "1F2E3D4C5B6A",
+      "name": "Chilled Water Pipe Riser",
+      "category": "Plumbing",
+      "storey": "Level 02",
+      "hasGeometry": true,
+      "bbox": { "minX": 1.8, "minY": -0.2, "minZ": 2.4, "maxX": 2.2, "maxY": 0.9, "maxZ": 4.2 }
+    },
+    {
+      "id": "el_3",
+      "globalId": "9X8Y7Z6W5V4U",
+      "name": "LV Cable Tray Corridor",
+      "category": "Electrical",
+      "storey": "Level 02",
+      "hasGeometry": true,
+      "bbox": { "minX": 3.85, "minY": 0.2, "minZ": 3.1, "maxX": 6.0, "maxY": 0.6, "maxZ": 3.3 }
+    }
+  ]
+}

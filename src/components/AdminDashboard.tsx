@@ -739,7 +739,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ClashGuard_Admin_Summary_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `Aeriod_Admin_Summary_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -754,7 +754,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `ClashGuard_Security_Audit_${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `Aeriod_Security_Audit_${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -778,7 +778,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `ClashGuard_Security_Audit_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.download = `Aeriod_Security_Audit_${new Date().toISOString().slice(0, 10)}.csv`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);

@@ -13,6 +13,8 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import { HowToUseGuide } from './HowToUseGuide';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface LandingScrubProps {
   isAuthenticated: boolean;
@@ -408,7 +410,7 @@ export const LandingScrub: React.FC<LandingScrubProps> = ({
       <main className="panels">
         <section className="panel" data-panel ref={panel0Ref}>
           <div className="eyebrow">
-            BIM Coordination <span>&middot;</span> MEP ClashGuard
+            BIM Coordination <span>&middot;</span> Aeriod
           </div>
           <h1>
             Detect conflicts.
@@ -476,7 +478,7 @@ export const LandingScrub: React.FC<LandingScrubProps> = ({
       </main>
 
       <footer className="foot" ref={footRef}>
-        MEP ClashGuard &nbsp;&middot;&nbsp; Scroll down for platform details &amp; workflow
+        Aeriod &nbsp;&middot;&nbsp; Scroll down for platform details &amp; workflow
       </footer>
 
       <div className="track" ref={trackRef} />
@@ -562,7 +564,7 @@ export const LandingScrub: React.FC<LandingScrubProps> = ({
                 onClick={isAuthenticated ? onGoDashboard : onGoLogin}
                 className="px-6 py-3 rounded-full bg-white text-[#0a0908] hover:bg-[#f2f0ec] text-xs font-semibold inline-flex items-center gap-2 transition self-start md:self-auto cursor-pointer"
               >
-                {isAuthenticated ? 'Open Workspace' : 'Try Demo Workspace'}
+                {isAuthenticated ? 'Open Workspace' : 'Sign In to Workspace'}
                 <ArrowUpRight className="w-4 h-4" />
               </button>
             </div>
@@ -573,7 +575,7 @@ export const LandingScrub: React.FC<LandingScrubProps> = ({
                   step: '01',
                   icon: UploadCloud,
                   title: 'Upload Building Model',
-                  desc: 'Create a project and upload .ifc / .ifczip files or load the built-in multi-discipline MEP demo.',
+                  desc: 'Create a project and upload .ifc / .ifczip files or verify parsed MEP geometry in 3D.',
                 },
                 {
                   step: '02',
@@ -613,6 +615,14 @@ export const LandingScrub: React.FC<LandingScrubProps> = ({
               })}
             </div>
           </div>
+
+          {/* Interactive How-To-Use Video Walkthrough Component */}
+          <HowToUseGuide
+            isAuthenticated={isAuthenticated}
+            onGoLogin={onGoLogin}
+            onGoRegister={onGoRegister}
+            onGoDashboard={onGoDashboard}
+          />
 
           {/* Dedicated User Panel & Admin Panel Overview */}
           <div className="space-y-8">
@@ -679,6 +689,7 @@ export const LandingScrub: React.FC<LandingScrubProps> = ({
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-3">
+              <PWAInstallButton variant="subtle" label="Install App" showGuideWhenUnavailable />
               <button
                 type="button"
                 onClick={isAuthenticated ? onGoDashboard : onGoLogin}
